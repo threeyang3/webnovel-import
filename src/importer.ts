@@ -14,6 +14,11 @@ export interface ImportResult {
   warnings: string[];
 }
 
+interface ImportOptions { createSeparate?: boolean; requireExistingSource?: boolean }
+const coverExtensions: Record<string, string> = {
+  'image/jpeg': 'jpg', 'image/png': 'png', 'image/webp': 'webp', 'image/gif': 'gif', 'image/avif': 'avif',
+};
+
 export function folderPath(value: string): string {
   const path = value.trim().replace(/\\/g, '/');
   if (path.startsWith('/') || /[:*?"<>|\u0000-\u001f]/.test(path) || path.split('/').some(p => p === '..' || p === '.')) {
@@ -39,8 +44,8 @@ function markdownText(value: string): string {
 
 export class Importer {
   private queue: Promise<unknown> = Promise.resolve();
-  private recent = new Map<string, TFile>();
-  private recentManual = new WeakMap<TFile, Record<string, unknown>>();
+  // Bridge writes until Obsidian replaces the cached frontmatter for that file.
+  private pending = new WeakMap<TFile, { before?: Record<string, unknown>; saved: Record<string, unknown> }>();
 
   constructor(private app: App, private settings: () => ImportSettings) {}
 
@@ -62,8 +67,9 @@ export class Importer {
     return parseSourceHtml(html, ref, 'remote');
   }
 
-  import(metadata: SourceMetadata, target?: TFile, options: { createSeparate?: boolean } = {}): Promise<ImportResult> {
-    return this.enqueue(() => this.write(metadata, target, options.createSeparate));
+  import(metadata: SourceMetadata, target?: TFile, options: ImportOptions = {}): Promise<ImportResult> {
+    const submitted = structuredClone(metadata);
+    return this.enqueue(() => this.write(submitted, target, options));
   }
 
   private enqueue<T>(write: () => Promise<T>): Promise<T> {
@@ -74,8 +80,10 @@ export class Importer {
 
   private cachedFrontmatter(file: TFile): Record<string, unknown> | undefined {
     const cached = this.app.metadataCache.getFileCache(file)?.frontmatter;
-    if (cached) this.recentManual.delete(file);
-    return cached ?? this.recentManual.get(file);
+    const pending = this.pending.get(file);
+    if (pending && cached === pending.before) return pending.saved;
+    this.pending.delete(file);
+    return cached;
   }
 
   prepareManual(draft: ManualWorkDraft): ManualWorkDraft {
@@ -117,7 +125,7 @@ export class Importer {
         ? this.app.vault.getAbstractFileByPath(fm.cover) : undefined;
       const coverLink = cover instanceof TFile ? `!${this.app.fileManager.generateMarkdownLink(cover, path, undefined, '封面')}` : undefined;
       const file = await this.app.vault.create(path, `---\n${stringifyYaml(fm)}---\n\n${this.initialBody(fm, undefined, coverLink)}`);
-      this.recentManual.set(file, fm);
+      this.pending.set(file, { saved: fm });
       return file;
     });
   }
@@ -129,43 +137,36 @@ export class Importer {
   /** Exact source ownership takes precedence over title/author candidates. */
   previewMatches(metadata: SourceMetadata): { exact?: TFile; candidates: TFile[]; warnings: string[] } {
     const warnings: string[] = [];
-    const exact = this.findMatches(metadata, warnings);
-    if (exact.length > 1) throw new Error(`同一来源已关联多个文件，请先整理：${exact.map(f => f.path).join('；')}`);
-    if (exact[0]) return { exact: exact[0], candidates: [], warnings };
-    const candidates = this.app.vault.getMarkdownFiles().filter(file => {
-      const local = this.cachedFrontmatter(file);
-      if (!local || !matchesTitle(local.title, metadata.title)) return false;
-      try {
-        const sources = getSources(local);
-        // Authorless, sourceless webnovels can be selected after a title match.
-        // A title match never binds a source or updates an existing Work on its own.
-        return matchesWork(local, metadata) ||
-          (local.type === 'work' && local.media === 'webnovel' && !sources.length && hasNoAuthors(local.authors));
-      }
-      catch { return false; } // Invalid plugin state cannot be an association target.
-    }).sort((a, b) => a.path.localeCompare(b.path));
-    return { candidates, warnings };
-  }
-
-  private findMatches(ref: BookRef, warnings: string[]): TFile[] {
-    const key = sourceKey(ref);
-    const matches = new Set<TFile>();
-    const recent = this.recent.get(key);
-    if (recent && this.app.vault.getAbstractFileByPath(recent.path) === recent) matches.add(recent);
+    const exact: TFile[] = [];
+    const candidates: TFile[] = [];
+    const key = sourceKey(metadata);
     for (const file of this.app.vault.getMarkdownFiles()) {
+      const local = this.cachedFrontmatter(file);
+      if (!local) continue;
+      let sources: SourceMetadata[];
       try {
-        if (this.sources(file).some(s => sourceKey(s) === key)) matches.add(file);
+        sources = getSources(local);
       } catch {
-        const state = this.app.metadataCache.getFileCache(file)?.frontmatter?.webnovel_import;
-        const rawSources = state && typeof state === 'object' ? state.sources : undefined;
-        if (Array.isArray(rawSources) && rawSources.some(s => s?.provider === ref.provider && s?.id === ref.id)) {
+        const state = local.webnovel_import;
+        const raw = state && typeof state === 'object' && 'sources' in state ? state.sources : undefined;
+        if (Array.isArray(raw) && raw.some(s => s?.provider === metadata.provider && s?.id === metadata.id)) {
           if (isCoreManaged(state)) throw new Error(`${file.path} 已由 Media Core 托管。请把采集结果导出到 Media Core。`);
           throw new Error(`${file.path} 已记录此来源，但插件数据格式不兼容或有误；请先检查该文件。`);
         }
         if (!isCoreManaged(state)) warnings.push(`${file.path} 的来源区格式不兼容，未参与本次自动去重检查。`);
+        continue;
+      }
+      if (sources.some(source => sourceKey(source) === key)) {
+        exact.push(file);
+      } else if (matchesWork(local, metadata) ||
+        (local.type === 'work' && local.media === 'webnovel' && !sources.length &&
+          hasNoAuthors(local.authors) && matchesTitle(local.title, metadata.title))) {
+        candidates.push(file);
       }
     }
-    return [...matches];
+    if (exact.length > 1) throw new Error(`同一来源已关联多个文件，请先整理：${exact.map(f => f.path).join('；')}`);
+    if (exact[0]) return { exact: exact[0], candidates: [], warnings };
+    return { candidates: candidates.sort((a, b) => a.path.localeCompare(b.path)), warnings };
   }
 
   private async ensureFolder(path: string): Promise<void> {
@@ -179,33 +180,46 @@ export class Importer {
     }
   }
 
-  private async cover(metadata: SourceMetadata, warnings: string[]): Promise<string | undefined> {
+  private async cover(metadata: SourceMetadata, warnings: string[], confirmDestination: () => void): Promise<string | undefined> {
     if (!metadata.cover_url || !this.settings().downloadCovers) return metadata.cover_url;
-    try {
-      const response = await requestUrl({ url: metadata.cover_url, throw: false });
-      const mime = Object.entries(response.headers).find(([key]) => key.toLowerCase() === 'content-type')?.[1].split(';')[0].trim().toLowerCase();
-      const ext = ({ 'image/jpeg': 'jpg', 'image/png': 'png', 'image/webp': 'webp', 'image/gif': 'gif', 'image/avif': 'avif' } as Record<string, string>)[mime ?? ''];
-      if (response.status !== 200 || !ext) throw new Error('封面响应不是支持的图片');
-      const folder = folderPath(this.settings().coverFolder);
-      await this.ensureFolder(folder);
-      const path = normalizePath(`${folder ? `${folder}/` : ''}${metadata.provider}-${metadata.id}-${hash(metadata.cover_url)}.${ext}`);
-      const existing = this.app.vault.getAbstractFileByPath(path);
-      if (!existing) await this.app.vault.createBinary(path, response.arrayBuffer);
-      else if (!(existing instanceof TFile)) throw new Error('封面位置被同名目录占用');
-      return path;
-    } catch (error) {
+    const fallback = (error: unknown) => {
       warnings.push(`封面未下载，保留原始图片链接：${error instanceof Error ? error.message : String(error)}`);
       return undefined;
-    }
+    };
+    let path: string;
+    let bytes: ArrayBuffer;
+    try {
+      const folder = folderPath(this.settings().coverFolder);
+      const base = normalizePath(`${folder ? `${folder}/` : ''}${metadata.provider}-${metadata.id}-${hash(metadata.cover_url)}`);
+      for (const extension of Object.values(coverExtensions)) {
+        const path = `${base}.${extension}`;
+        if (this.app.vault.getAbstractFileByPath(path) instanceof TFile) return path;
+      }
+      const response = await requestUrl({ url: metadata.cover_url, throw: false });
+      const mime = Object.entries(response.headers).find(([key]) => key.toLowerCase() === 'content-type')?.[1].split(';')[0].trim().toLowerCase();
+      const ext = coverExtensions[mime ?? ''];
+      if (response.status !== 200 || !ext) throw new Error('封面响应不是支持的图片');
+      await this.ensureFolder(folder);
+      path = `${base}.${ext}`;
+      const existing = this.app.vault.getAbstractFileByPath(path);
+      if (existing instanceof TFile) return path;
+      if (existing) throw new Error('封面位置被同名目录占用');
+      bytes = response.arrayBuffer;
+    } catch (error) { return fallback(error); }
+
+    confirmDestination();
+    try {
+      await this.app.vault.createBinary(path, bytes);
+      return path;
+    } catch (error) { return fallback(error); }
   }
 
-  private async write(metadata: SourceMetadata, explicitTarget?: TFile, createSeparate = false): Promise<ImportResult> {
-    if (!metadata.title.trim()) throw new Error('请填写作品标题。');
+  private planWrite(metadata: SourceMetadata, explicitTarget: TFile | undefined, createSeparate = false) {
     if (explicitTarget && this.app.vault.getAbstractFileByPath(explicitTarget.path) !== explicitTarget) {
       throw new Error('目标笔记已移动或删除，请重新选择。');
     }
     const plan = this.previewMatches(metadata);
-    const warnings = [...metadata.warnings, ...plan.warnings];
+    if (createSeparate && plan.exact) throw new Error(`此来源已关联 ${plan.exact.path}，请重新预览。`);
     if (explicitTarget && plan.exact && plan.exact !== explicitTarget) {
       throw new Error(`此来源已经关联 ${plan.exact.path}，本次未改动其他文件。`);
     }
@@ -213,43 +227,75 @@ export class Importer {
     if (!target && plan.candidates.length && !createSeparate) {
       throw new Error(`发现可能已存在的作品，请单独预览并选择关联或独立创建：${plan.candidates.map(f => f.path).join('；')}`);
     }
+    return { target, exact: plan.exact, warnings: plan.warnings };
+  }
+
+  private async write(metadata: SourceMetadata, explicitTarget: TFile | undefined,
+    { createSeparate, requireExistingSource }: ImportOptions): Promise<ImportResult> {
+    if (!metadata.title.trim()) throw new Error('请填写作品标题。');
+    const plan = this.planWrite(metadata, explicitTarget, createSeparate);
+    const { target } = plan;
+    const warnings = [...metadata.warnings, ...plan.warnings];
+    const confirmDestination = () => {
+      // Sync or another plugin may change ownership during folder creation or a cover download.
+      if (this.planWrite(metadata, explicitTarget, createSeparate).target !== target) {
+        throw new Error('此来源的归属已变化，请重新预览后保存。');
+      }
+    };
+    // Refreshes and exact matches may only update a source the note still owns.
+    const checkTarget = (frontmatter: Record<string, unknown>) => {
+      const sources = getSources(frontmatter);
+      if ((requireExistingSource || plan.exact) && !sources.some(source => sourceKey(source) === sourceKey(metadata))) {
+        throw new Error('目标笔记已移除此来源，请重新预览后选择关联目标。');
+      }
+    };
+    const options = { uid: `work-${crypto.randomUUID()}`, summaryLength: this.settings().summaryLength };
+    let useCover = Boolean(metadata.cover_url);
     if (target) {
       // A handoff can update the note before Obsidian refreshes its metadata cache.
+      let current: Record<string, unknown>;
       if (typeof getFrontMatterInfo === 'function') {
-        const current = getFrontMatterInfo(await this.app.vault.read(target));
-        if (current.exists) getSources(parseYaml(current.frontmatter) ?? {});
+        const info = getFrontMatterInfo(await this.app.vault.read(target));
+        current = info.exists ? parseYaml(info.frontmatter) ?? {} : {};
       } else {
-        this.sources(target); // Obsidian 1.5.0–1.5.6 do not expose getFrontMatterInfo.
+        current = this.cachedFrontmatter(target) ?? {}; // Obsidian 1.5.0–1.5.6.
       }
+      checkTarget(current);
+      if (useCover) useCover = upsertFrontmatter(current, metadata, options).adopted.includes('cover');
     }
-    const cover = await this.cover(metadata, warnings);
-    const options = { uid: `work-${crypto.randomUUID()}`, cover, summaryLength: this.settings().summaryLength };
+    const cover = useCover ? await this.cover(metadata, warnings, confirmDestination) : undefined;
     let adopted: string[] = [];
     let preserved: string[] = [];
     if (target) {
+      confirmDestination();
+      const before = this.app.metadataCache.getFileCache(target)?.frontmatter;
+      let saved!: Record<string, unknown>;
       await this.app.fileManager.processFrontMatter(target, frontmatter => {
+        checkTarget(frontmatter);
         const localCover = typeof frontmatter.cover === 'string' && !/^https?:\/\//i.test(frontmatter.cover)
           && this.app.vault.getAbstractFileByPath(frontmatter.cover) instanceof TFile ? frontmatter.cover : undefined;
-        const retainedCover = !cover && metadata.cover_url && localCover ? localCover : cover;
+        const retainedCover = !cover && useCover && localCover ? localCover : cover;
         const result = upsertFrontmatter(frontmatter, metadata, { ...options, cover: retainedCover });
         Object.assign(frontmatter, result.frontmatter);
+        saved = result.frontmatter;
         adopted = result.adopted;
         preserved = result.preserved;
       });
-      this.recent.set(sourceKey(metadata), target);
+      this.pending.set(target, { before, saved });
       return { file: target, created: false, adopted, preserved, warnings };
     }
 
-    const result = upsertFrontmatter({}, metadata, options);
+    const result = upsertFrontmatter({}, metadata, { ...options, cover });
     const folder = folderPath(this.settings().outputFolder);
     await this.ensureFolder(folder);
+    confirmDestination();
     const base = `${folder ? `${folder}/` : ''}${fileStem(metadata.title)}`;
     let path = `${base}.md`;
     if (this.app.vault.getAbstractFileByPath(path)) path = `${base} (${metadata.provider}-${metadata.id}).md`;
     for (let suffix = 2; this.app.vault.getAbstractFileByPath(path); suffix++) path = `${base} (${metadata.provider}-${metadata.id}-${suffix}).md`;
     const body = this.initialBody(result.frontmatter, metadata);
     const file = await this.app.vault.create(normalizePath(path), `---\n${stringifyYaml(result.frontmatter)}---\n\n${body}`);
-    this.recent.set(sourceKey(metadata), file);
+    this.pending.set(file, { saved: result.frontmatter });
     return { file, created: true, adopted: result.adopted, preserved: result.preserved, warnings };
   }
 

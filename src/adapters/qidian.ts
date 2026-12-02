@@ -2,6 +2,13 @@ import type { BookRef } from '../types';
 import type { SourceAdapter, SourceFields, ResolveUrl } from './types';
 import { clean, text, textWithBreaks, meta, imageUrl, status, pageIdentities } from './shared';
 
+function bookCover(value: string | null | undefined, ref: BookRef): string | undefined {
+  const url = imageUrl(value, ref.url);
+  if (!url) return undefined;
+  const id = /^\/qdbimg\/\d+\/(\d+)\/[^/]+$/.exec(new URL(url).pathname)?.[1];
+  return id === ref.id ? url : undefined;
+}
+
 export const qidianAdapter = {
   provider: 'qidian',
   name: '起点中文网',
@@ -36,8 +43,8 @@ export const qidianAdapter = {
     result.description = visibleDescription || meta(doc, 'og:novel:description') || meta(doc, 'og:description');
     const cover = doc.querySelector('#book-detail #bookImg');
     const visibleCover = cover?.getAttribute('data-bid') === ref.id
-      ? imageUrl(cover.querySelector('img')?.getAttribute('src'), ref.url) : undefined;
-    result.cover_url = visibleCover || imageUrl(meta(doc, 'og:image'), ref.url);
+      ? bookCover(cover.querySelector('img')?.getAttribute('src'), ref) : undefined;
+    result.cover_url = visibleCover || bookCover(meta(doc, 'og:image'), ref);
 
     const visibleTags = header ? Array.from(header.querySelectorAll('.book-attribute a'))
       .map(link => clean(link.textContent)).filter((tag): tag is string => Boolean(tag)) : [];

@@ -5,7 +5,7 @@ import { DEFAULT_SETTINGS, ImportSettings, ImportMode } from './types';
 import { ArchiveExportModal, BatchImportModal, SingleImportModal } from './ui';
 import { isCoreManaged } from './merge';
 import { makeBookmarklet, parseCapturePayload } from './browser-capture';
-import { parseBookUrl } from './sources';
+import { parseBookUrl, storedBookRef } from './sources';
 import { sourceKey } from './types';
 import { openMediaCorePreview, resolveImportRoute } from './media-core-integration';
 import { ManualWorkModal } from './manual-ui';
@@ -139,15 +139,19 @@ export default class WebnovelPlugin extends Plugin {
     catch (error) { new Notice(error instanceof Error ? error.message : String(error), 10000); return; }
     let recoveryUrl: string | undefined;
     for (const source of sources) {
+      let url: string | undefined;
+      let name: string = source.provider;
       try {
+        url = storedBookRef(source).url;
+        name = providerName(source.provider);
         if (this.importRoute().kind !== 'independent') throw new Error('当前模式已切换，请通过单条预览交给 Media Core。');
-        const metadata = await this.importer.fetch(source.url);
+        const metadata = await this.importer.fetch(url);
         if (this.importRoute().kind !== 'independent') throw new Error('当前模式已切换，请通过单条预览交给 Media Core。');
-        const result = await this.importer.import(metadata, file);
-        new Notice(`${providerName(source.provider)}已刷新：采用 ${result.adopted.length} 项，保留 ${result.preserved.length} 项人工/其他来源值。${result.warnings.length ? `\n${result.warnings.join('\n')}` : ''}`, 8000);
+        const result = await this.importer.import(metadata, file, { requireExistingSource: true });
+        new Notice(`${name}已刷新：采用 ${result.adopted.length} 项，保留 ${result.preserved.length} 项人工/其他来源值。${result.warnings.length ? `\n${result.warnings.join('\n')}` : ''}`, 8000);
       } catch (error) {
-        recoveryUrl ??= source.url;
-        new Notice(`${providerName(source.provider)}刷新失败：${error instanceof Error ? error.message : String(error)}`, 10000);
+        recoveryUrl ??= url;
+        new Notice(`${name}刷新失败：${error instanceof Error ? error.message : String(error)}`, 10000);
       }
     }
     if (recoveryUrl) new SingleImportModal(this, file, { url: recoveryUrl }).open();

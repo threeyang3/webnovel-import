@@ -155,6 +155,26 @@ test('live source fields keep their observation when another field is corrected'
   }
 });
 
+test('partial refresh keeps mixed manual provenance without inventing an edit time', () => {
+  const original = source();
+  const locator = 'manual:用户改写简介';
+  const initial = upsertFrontmatter({}, {
+    ...original, description: '手改简介', evidence: { ...original.evidence, description: locator },
+  }, options).frontmatter;
+  const later = upsertFrontmatter(initial, {
+    ...original, description: undefined, fetched_at: exported,
+  }, options).frontmatter;
+  const [snapshot] = getSources(later);
+  const observation = toMediaCoreSource(snapshot, { archive: true, now });
+  assert.deepEqual((observation.field_evidence as Record<string, unknown>)['/fields/summary'],
+    { state: 'retained', basis: 'manual-entry', locator });
+  const noLocator = upsertFrontmatter({}, { ...original, evidence: {} }, options).frontmatter;
+  const unselected = upsertFrontmatter(noLocator, {
+    ...original, description: '', evidence: { description: 'manual:表单留空' },
+  }, options).frontmatter;
+  assert.equal(getSources(unselected)[0].evidence.description, undefined);
+});
+
 test('manual input keeps its own evidence and the managed guard rejects independent writes', () => {
   const metadata = source('manual');
   const observation = toMediaCoreSource(metadata, { now });

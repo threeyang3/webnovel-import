@@ -152,3 +152,15 @@ test('summary length counts Unicode code points including ellipsis, and unsuppor
   assert.throws(() => getSources(current), /schema_version/);
   assert.equal(current.title, '保留');
 });
+
+test('source snapshot keeps page identity and acquisition evidence tied to the current read', () => {
+  const browser = upsertFrontmatter({}, source({ acquisition: 'browser',
+    evidence: { identity: '#bookImg[data-bid]', acquisition: '浏览器书签', description: '#book-intro-detail' },
+  }), options).frontmatter;
+  const updated = upsertFrontmatter(browser, source({ acquisition: 'manual', description: undefined }), options);
+  const [snapshot] = getSources(updated.frontmatter);
+  assert.equal(snapshot.evidence.identity, undefined);
+  assert.equal(snapshot.evidence.acquisition, undefined);
+  assert.equal(snapshot.evidence.description, '#book-intro-detail');
+  assert.equal(snapshot.retained_field_acquisitions?.description, 'browser');
+});

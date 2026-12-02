@@ -31,9 +31,11 @@ export function imageUrl(value: string | null | undefined, base: string): string
 
 export function status(value: string | undefined): SourceMetadata['serialization_status'] {
   if (!value) return undefined;
-  if (/完结|完本|已完成/.test(value)) return 'completed';
-  if (/暂停|停更|断更/.test(value)) return 'paused';
-  if (/连载/.test(value)) return 'ongoing';
+  // Jinjiang's mobile status row also contains the contract status and word count.
+  const labels = value.split(/[\s/／|｜]+/);
+  if (labels.some(label => /^(?:已(?:经)?)?(?:完结|完本|完成)$/.test(label))) return 'completed';
+  if (labels.some(label => /^(?:已)?(?:暂停(?:更新)?|停更|断更)中?$/.test(label))) return 'paused';
+  if (labels.some(label => /^(?:正在)?连载中?$/.test(label))) return 'ongoing';
   return undefined;
 }
 
@@ -41,9 +43,14 @@ export interface Identity { book: BookRef; evidence: string }
 
 export function pageIdentities(doc: Document, ref: BookRef, resolveUrl: ResolveUrl) {
   const identities: Identity[] = [];
+  // Keep the directory context for relative links, but never supply the very
+  // book ID the document needs to prove (e.g. href="#" or "?utm_source=...").
+  const base = new URL(ref.url);
+  base.search = '';
+  base.pathname = base.pathname.replace(/\/\d+(\/?)$/, '/_$1');
   const addUrl = (value: string | null | undefined, evidence: string): void => {
-    if (!value) return;
-    try { identities.push({ book: resolveUrl(new URL(value, ref.url).href), evidence }); }
+    if (!value?.trim()) return;
+    try { identities.push({ book: resolveUrl(new URL(value, base).href), evidence }); }
     catch { /* A homepage, author or other non-book URL is not book identity evidence. */ }
   };
   addUrl(doc.querySelector('link[rel="canonical"]')?.getAttribute('href'), 'link[rel="canonical"]');
