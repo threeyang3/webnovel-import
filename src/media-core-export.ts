@@ -1,7 +1,7 @@
 import {
   normalizeDisplayTime, normalizeExternalUrl, normalizePartialDate, normalizeSourceV2, normalizeTimestamp, SOURCE_V2_PROTOCOL,
 } from '../vendor/media-source-v2.cjs';
-import { parseBookUrl } from './sources';
+import { storedBookRef } from './sources';
 import type { SourceMetadata } from './types';
 
 const mappedFields = {
@@ -45,10 +45,7 @@ function chapterUpdate(source: SourceMetadata, locator: string): string | undefi
 export function toMediaCoreSource(
   source: SourceMetadata, { archive = false, now = () => new Date().toISOString() } = {},
 ): Record<string, unknown> {
-  const ref = parseBookUrl(source.url);
-  if (ref.id !== source.id || ref.provider !== source.provider) {
-    throw new Error('来源的作品链接与 ID 不一致，无法导出。');
-  }
+  const ref = storedBookRef(source);
   const locators = Object.fromEntries(Object.entries(source.evidence ?? {}).filter(([, value]) => typeof value === 'string'));
   const acquisition = ['remote', 'html', 'browser', 'manual'].includes(source.acquisition) ? source.acquisition : undefined;
   const currentTime = optionalValue(source.fetched_at, normalizeTimestamp);
@@ -65,7 +62,11 @@ export function toMediaCoreSource(
     const isManual = acquisition === 'manual' || locator?.startsWith('manual:');
     const retainedAt = source.retained_fields?.[key];
     const priorAcquisition = source.retained_field_acquisitions?.[key];
-    if (retainedAt !== undefined && (archive || !locator?.startsWith('manual:'))) {
+    if (retainedAt !== undefined) {
+      // A correction mixed into an old capture has no recorded edit time.
+      if (locator?.startsWith('manual:') && priorAcquisition !== 'manual') {
+        return { state: 'retained', basis: 'manual-entry', locator };
+      }
       const basis = priorAcquisition === 'remote' || priorAcquisition === 'browser' ? 'source-observation'
         : priorAcquisition === 'manual' ? 'manual-entry' : 'local-document-read';
       const observed_at = basis !== 'local-document-read' ? optionalValue(retainedAt, normalizeTimestamp) : undefined;

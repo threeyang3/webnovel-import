@@ -1,18 +1,33 @@
 import type { BookRef } from '../types';
 import type { SourceAdapter, SourceFields, ResolveUrl } from './types';
-import { clean, text, imageUrl, status, pageIdentities } from './shared';
+import { clean, text, textWithBreaks, imageUrl, status, pageIdentities } from './shared';
 
-function fanqieCover(doc: Document, ref: BookRef, resolveUrl: ResolveUrl): { url: string; evidence: string } | undefined {
+interface BookRecord { '@id': string; images?: unknown; image?: unknown }
+
+function bookRecords(doc: Document): BookRecord[] {
+  const records: BookRecord[] = [];
   for (const script of Array.from(doc.querySelectorAll('script[type="application/ld+json"]'))) {
-    let data: Record<string, unknown>;
     try {
       const parsed: unknown = JSON.parse(script.textContent || '');
-      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) continue;
-      data = parsed as Record<string, unknown>;
+      for (const root of Array.isArray(parsed) ? parsed : [parsed]) {
+        if (root && typeof root === 'object' && typeof root['@id'] === 'string') records.push(root);
+      }
     } catch { continue; }
+  }
+  return records;
+}
+
+function coverUrl(value: string | null | undefined, base: string): string | undefined {
+  if (!value?.trim() || /^\d+$|^[?#]/.test(value.trim())) return undefined;
+  const url = imageUrl(value, base);
+  // Grey loading image observed on public work pages.
+  if (url && !new URL(url).pathname.includes('/novel-static/5cb03bd354145bc7815a5e09d4b15cfc')) return url;
+}
+
+function fanqieCover(doc: Document, ref: BookRef, resolveUrl: ResolveUrl): { url: string; evidence: string } | undefined {
+  for (const data of bookRecords(doc)) {
     // The real public page has a Baidu JSON-LD block with the canonical book URL
     // in @id and the actual signed cover URL in images. Never use numeric IDs.
-    if (typeof data['@id'] !== 'string') continue;
     let identity: BookRef;
     try { identity = resolveUrl(data['@id']); } catch { continue; }
     if (identity.provider !== ref.provider || identity.id !== ref.id) continue;
@@ -20,15 +35,12 @@ function fanqieCover(doc: Document, ref: BookRef, resolveUrl: ResolveUrl): { url
     const images = Array.isArray(value) ? value : [value];
     for (const candidate of images) {
       if (typeof candidate !== 'string') continue;
-      const url = imageUrl(candidate, ref.url);
+      const url = coverUrl(candidate, ref.url);
       if (url) return { url, evidence: '作品页 JSON-LD images/image，@id 与作品链接一致' };
     }
   }
-  const url = imageUrl(doc.querySelector('.page-header-info .book-cover-img')?.getAttribute('src'), ref.url);
-  // This URL was observed in real HTML and visually verified to be a grey loading
-  // placeholder. It is not a cover, even though its element is book-cover-img.
-  if (!url || new URL(url).pathname.includes('/novel-static/5cb03bd354145bc7815a5e09d4b15cfc')) return undefined;
-  return { url, evidence: '作品页 .page-header-info .book-cover-img[src]，已排除已知加载占位图' };
+  const url = coverUrl(doc.querySelector('.page-header-info .book-cover-img')?.getAttribute('src'), ref.url);
+  if (url) return { url, evidence: '作品页 .page-header-info .book-cover-img[src]，已排除已知加载占位图' };
 }
 
 export const fanqieAdapter = {
@@ -41,20 +53,7 @@ export const fanqieAdapter = {
   },
   identities(doc: Document, ref: BookRef, resolveUrl: ResolveUrl) {
     const { identities, addUrl } = pageIdentities(doc, ref, resolveUrl);
-    if (!identities.length) {
-      // Fanqie's real public page has a top-level book @id. Nested recommendation
-      // IDs cannot establish this page's identity; multiple root books are ambiguous.
-      for (const script of Array.from(doc.querySelectorAll('script[type="application/ld+json"]'))) {
-        let data: unknown;
-        try { data = JSON.parse(script.textContent || ''); } catch { continue; }
-        const roots = Array.isArray(data) ? data : [data];
-        for (const root of roots) {
-          if (root && typeof root === 'object' && typeof (root as Record<string, unknown>)['@id'] === 'string') {
-            addUrl((root as Record<string, string>)['@id'], '作品页 JSON-LD 顶层 @id');
-          }
-        }
-      }
-    }
+    for (const record of bookRecords(doc)) addUrl(record['@id'], '作品页 JSON-LD 顶层 @id');
     return identities;
   },
   parse(doc: Document, ref: BookRef, resolveUrl: ResolveUrl): SourceFields {
@@ -76,7 +75,7 @@ export const fanqieAdapter = {
       result.last_updated_at = text(header, '.info-last-time');
       result.latest_chapter = text(header, '.info-last-title')?.replace(/^最近更新\s*[：:]\s*/, '');
     }
-    result.description = text(doc, '.page-body .page-abstract-content');
+    result.description = textWithBreaks(doc, '.page-body .page-abstract-content');
     result.evidence.title = '作品页 .page-header-info .info-name h1';
     result.evidence.authors = '作品页 .page-header-info .author-name-text';
     if (result.description) result.evidence.description = '作品页 .page-body .page-abstract-content';

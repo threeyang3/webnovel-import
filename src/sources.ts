@@ -33,6 +33,15 @@ export function parseBookUrl(input: string): BookRef {
   throw new Error(`仅支持${sourceAdapters.map(a => a.name).join('、')}作品详情页；请勿使用章节或搜索页链接。`);
 }
 
+/** Stored links can be edited independently of the platform and string ID. */
+export function storedBookRef(source: BookRef): BookRef {
+  const ref = parseBookUrl(source.url);
+  if (ref.provider !== source.provider || ref.id !== source.id) {
+    throw new Error('已保存的作品链接与 ID 不一致或平台不符，请先核对来源记录。');
+  }
+  return ref;
+}
+
 /** Jinjiang uses GB18030. A browser-saved UTF-8 file may keep the original meta tag. */
 export function decodeHtmlBytes(bytes: ArrayBuffer, contentType?: string): string {
   const legacyCharset = /^(?:gb18030|gbk|gb2312)$/i;

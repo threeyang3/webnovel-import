@@ -62,7 +62,7 @@ function isEmpty(value: unknown): boolean {
 }
 
 function isManualField(source: SourceMetadata, field: string): boolean {
-  return source.acquisition === 'manual' || source.evidence[field]?.startsWith('manual:') === true;
+  return source.acquisition === 'manual' || source.evidence?.[field]?.startsWith('manual:') === true;
 }
 
 function isMissingSourceField(source: SourceMetadata, field: typeof metadataFields[number]): boolean {
@@ -88,7 +88,7 @@ function mergeSnapshot(previous: SourceMetadata | undefined, incoming: SourceMet
     ...previous,
     ...incoming,
     authors: [...incoming.authors],
-    evidence: { ...previous?.evidence, ...incoming.evidence },
+    evidence: { ...incoming.evidence },
     warnings: [...incoming.warnings],
   };
   const retainedFields = { ...previous?.retained_fields };
@@ -109,15 +109,13 @@ function mergeSnapshot(previous: SourceMetadata | undefined, incoming: SourceMet
       }
       if (acquisition) retainedAcquisitions[field] = acquisition;
       else delete retainedAcquisitions[field];
-      if (previous.evidence[field] !== undefined) snapshot.evidence[field] = previous.evidence[field];
-      else if (previous.acquisition === 'manual') snapshot.evidence[field] = 'manual:用户手工录入';
+      if (previous.evidence?.[field] !== undefined) snapshot.evidence[field] = previous.evidence[field];
+      else if (acquisition === 'manual') snapshot.evidence[field] = 'manual:用户手工录入';
+      else delete snapshot.evidence[field];
     } else {
       delete retainedFields[field];
       delete retainedAcquisitions[field];
-      if (!isMissingSourceField(incoming, field) && incoming.evidence[field] === undefined) {
-        // Old manual evidence must not be attached to a newly fetched value.
-        delete snapshot.evidence[field];
-      }
+      if (isMissingSourceField(incoming, field)) delete snapshot.evidence[field];
     }
   }
   if (Object.keys(retainedFields).length) snapshot.retained_fields = retainedFields;

@@ -6,6 +6,7 @@ import { SourceMetadata, sourceKey } from './types';
 import { toMediaCoreSource } from './media-core-export';
 import { resolveImportRoute } from './media-core-integration';
 import { isCoreManaged } from './merge';
+import { isHttpUrl } from './manual-work';
 
 async function copyMediaCoreSource(metadata: SourceMetadata, archive = false): Promise<void> {
   await navigator.clipboard.writeText(JSON.stringify(toMediaCoreSource(metadata, { archive }), null, 2));
@@ -156,7 +157,10 @@ export class SingleImportModal extends Modal {
     const readForm = () => {
       if (yearText && (!/^\d{4}$/.test(yearText) || Number(yearText) === 0)) throw new Error('年份请填四位数字，未知时留空。');
       set('first_published_year', yearText ? Number(yearText) : undefined);
-      if (edited.cover_url && !/^https?:\/\//i.test(edited.cover_url)) throw new Error('封面链接须为 http 或 https 地址。');
+      if (edited.cover_url) {
+        if (!isHttpUrl(edited.cover_url)) throw new Error('封面请填写完整且不含账号密码的 HTTP 或 HTTPS 图片地址。');
+        edited.cover_url = new URL(edited.cover_url).href;
+      }
       if (!edited.title.trim()) throw new Error('请填写作品标题。');
     };
     const route = this.plugin.importRoute();
@@ -192,16 +196,18 @@ export class SingleImportModal extends Modal {
     }
     const matchArea = this.form.createDiv({ cls: 'webnovel-matches' });
     let selected: TFile | undefined;
+    let exact: TFile | undefined;
     let createSeparate = false;
     let unresolved = false;
     let matchError: string | undefined;
     updateMatches = () => {
-      matchArea.empty(); selected = undefined; createSeparate = false; unresolved = false; matchError = undefined;
+      matchArea.empty(); selected = undefined; exact = undefined; createSeparate = false; unresolved = false; matchError = undefined;
       if (this.target) return;
       try {
         const plan = this.plugin.importer.previewMatches(edited);
         for (const warning of plan.warnings) matchArea.createEl('p', { text: warning });
         if (plan.exact) {
+          exact = plan.exact;
           matchArea.createEl('p', { text: `已有相同来源，将更新：${plan.exact.path}` });
           return;
         }
@@ -234,7 +240,8 @@ export class SingleImportModal extends Modal {
         if (matchError) throw new Error(matchError);
         if (unresolved) throw new Error('请先选择关联已有作品或独立创建。');
         this.status.setText('正在保存作品资料…');
-        const result = await this.plugin.importer.import(edited, this.target ?? selected, { createSeparate });
+        const result = await this.plugin.importer.import(edited, this.target ?? exact ?? selected,
+          { createSeparate, requireExistingSource: !!exact });
         this.initial?.onAccepted?.();
         new Notice(`${result.created ? '已创建' : '已更新'}：${result.file.basename}${result.warnings.length ? `\n${result.warnings.join('\n')}` : ''}`, 8000);
         await this.app.workspace.getLeaf(false).openFile(result.file);

@@ -1539,17 +1539,21 @@ function imageUrl(value, base) {
 }
 function status(value) {
   if (!value) return void 0;
-  if (/完结|完本|已完成/.test(value)) return "completed";
-  if (/暂停|停更|断更/.test(value)) return "paused";
-  if (/连载/.test(value)) return "ongoing";
+  const labels = value.split(/[\s/／|｜]+/);
+  if (labels.some((label) => /^(?:已(?:经)?)?(?:完结|完本|完成)$/.test(label))) return "completed";
+  if (labels.some((label) => /^(?:已)?(?:暂停(?:更新)?|停更|断更)中?$/.test(label))) return "paused";
+  if (labels.some((label) => /^(?:正在)?连载中?$/.test(label))) return "ongoing";
   return void 0;
 }
 function pageIdentities(doc, ref, resolveUrl) {
   const identities = [];
+  const base = new URL(ref.url);
+  base.search = "";
+  base.pathname = base.pathname.replace(/\/\d+(\/?)$/, "/_$1");
   const addUrl = (value, evidence) => {
-    if (!value) return;
+    if (!value?.trim()) return;
     try {
-      identities.push({ book: resolveUrl(new URL(value, ref.url).href), evidence });
+      identities.push({ book: resolveUrl(new URL(value, base).href), evidence });
     } catch {
     }
   };
@@ -1570,6 +1574,12 @@ function validateIdentities(identities, ref) {
 }
 
 // src/adapters/qidian.ts
+function bookCover(value, ref) {
+  const url = imageUrl(value, ref.url);
+  if (!url) return void 0;
+  const id = /^\/qdbimg\/\d+\/(\d+)\/[^/]+$/.exec(new URL(url).pathname)?.[1];
+  return id === ref.id ? url : void 0;
+}
 var qidianAdapter = {
   provider: "qidian",
   name: "\u8D77\u70B9\u4E2D\u6587\u7F51",
@@ -1599,8 +1609,8 @@ var qidianAdapter = {
     const visibleDescription = textWithBreaks(doc, "#book-intro-detail");
     result.description = visibleDescription || meta(doc, "og:novel:description") || meta(doc, "og:description");
     const cover = doc.querySelector("#book-detail #bookImg");
-    const visibleCover = cover?.getAttribute("data-bid") === ref.id ? imageUrl(cover.querySelector("img")?.getAttribute("src"), ref.url) : void 0;
-    result.cover_url = visibleCover || imageUrl(meta(doc, "og:image"), ref.url);
+    const visibleCover = cover?.getAttribute("data-bid") === ref.id ? bookCover(cover.querySelector("img")?.getAttribute("src"), ref) : void 0;
+    result.cover_url = visibleCover || bookCover(meta(doc, "og:image"), ref);
     const visibleTags = header ? Array.from(header.querySelectorAll(".book-attribute a")).map((link) => clean(link.textContent)).filter((tag) => Boolean(tag)) : [];
     const category = meta(doc, "og:novel:category");
     if (visibleTags.length) result.tags = [...new Set(visibleTags)];
@@ -1629,17 +1639,27 @@ var qidianAdapter = {
 };
 
 // src/adapters/fanqie.ts
-function fanqieCover(doc, ref, resolveUrl) {
+function bookRecords(doc) {
+  const records = [];
   for (const script of Array.from(doc.querySelectorAll('script[type="application/ld+json"]'))) {
-    let data;
     try {
       const parsed = JSON.parse(script.textContent || "");
-      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) continue;
-      data = parsed;
+      for (const root of Array.isArray(parsed) ? parsed : [parsed]) {
+        if (root && typeof root === "object" && typeof root["@id"] === "string") records.push(root);
+      }
     } catch {
       continue;
     }
-    if (typeof data["@id"] !== "string") continue;
+  }
+  return records;
+}
+function coverUrl(value, base) {
+  if (!value?.trim() || /^\d+$|^[?#]/.test(value.trim())) return void 0;
+  const url = imageUrl(value, base);
+  if (url && !new URL(url).pathname.includes("/novel-static/5cb03bd354145bc7815a5e09d4b15cfc")) return url;
+}
+function fanqieCover(doc, ref, resolveUrl) {
+  for (const data of bookRecords(doc)) {
     let identity;
     try {
       identity = resolveUrl(data["@id"]);
@@ -1651,13 +1671,12 @@ function fanqieCover(doc, ref, resolveUrl) {
     const images = Array.isArray(value) ? value : [value];
     for (const candidate of images) {
       if (typeof candidate !== "string") continue;
-      const url2 = imageUrl(candidate, ref.url);
+      const url2 = coverUrl(candidate, ref.url);
       if (url2) return { url: url2, evidence: "\u4F5C\u54C1\u9875 JSON-LD images/image\uFF0C@id \u4E0E\u4F5C\u54C1\u94FE\u63A5\u4E00\u81F4" };
     }
   }
-  const url = imageUrl(doc.querySelector(".page-header-info .book-cover-img")?.getAttribute("src"), ref.url);
-  if (!url || new URL(url).pathname.includes("/novel-static/5cb03bd354145bc7815a5e09d4b15cfc")) return void 0;
-  return { url, evidence: "\u4F5C\u54C1\u9875 .page-header-info .book-cover-img[src]\uFF0C\u5DF2\u6392\u9664\u5DF2\u77E5\u52A0\u8F7D\u5360\u4F4D\u56FE" };
+  const url = coverUrl(doc.querySelector(".page-header-info .book-cover-img")?.getAttribute("src"), ref.url);
+  if (url) return { url, evidence: "\u4F5C\u54C1\u9875 .page-header-info .book-cover-img[src]\uFF0C\u5DF2\u6392\u9664\u5DF2\u77E5\u52A0\u8F7D\u5360\u4F4D\u56FE" };
 }
 var fanqieAdapter = {
   provider: "fanqie",
@@ -1669,22 +1688,7 @@ var fanqieAdapter = {
   },
   identities(doc, ref, resolveUrl) {
     const { identities, addUrl } = pageIdentities(doc, ref, resolveUrl);
-    if (!identities.length) {
-      for (const script of Array.from(doc.querySelectorAll('script[type="application/ld+json"]'))) {
-        let data;
-        try {
-          data = JSON.parse(script.textContent || "");
-        } catch {
-          continue;
-        }
-        const roots = Array.isArray(data) ? data : [data];
-        for (const root of roots) {
-          if (root && typeof root === "object" && typeof root["@id"] === "string") {
-            addUrl(root["@id"], "\u4F5C\u54C1\u9875 JSON-LD \u9876\u5C42 @id");
-          }
-        }
-      }
-    }
+    for (const record of bookRecords(doc)) addUrl(record["@id"], "\u4F5C\u54C1\u9875 JSON-LD \u9876\u5C42 @id");
     return identities;
   },
   parse(doc, ref, resolveUrl) {
@@ -1705,7 +1709,7 @@ var fanqieAdapter = {
       result.last_updated_at = text(header, ".info-last-time");
       result.latest_chapter = text(header, ".info-last-title")?.replace(/^最近更新\s*[：:]\s*/, "");
     }
-    result.description = text(doc, ".page-body .page-abstract-content");
+    result.description = textWithBreaks(doc, ".page-body .page-abstract-content");
     result.evidence.title = "\u4F5C\u54C1\u9875 .page-header-info .info-name h1";
     result.evidence.authors = "\u4F5C\u54C1\u9875 .page-header-info .author-name-text";
     if (result.description) result.evidence.description = "\u4F5C\u54C1\u9875 .page-body .page-abstract-content";
@@ -1933,6 +1937,13 @@ function parseBookUrl(input) {
   }
   throw new Error(`\u4EC5\u652F\u6301${sourceAdapters.map((a) => a.name).join("\u3001")}\u4F5C\u54C1\u8BE6\u60C5\u9875\uFF1B\u8BF7\u52FF\u4F7F\u7528\u7AE0\u8282\u6216\u641C\u7D22\u9875\u94FE\u63A5\u3002`);
 }
+function storedBookRef(source) {
+  const ref = parseBookUrl(source.url);
+  if (ref.provider !== source.provider || ref.id !== source.id) {
+    throw new Error("\u5DF2\u4FDD\u5B58\u7684\u4F5C\u54C1\u94FE\u63A5\u4E0E ID \u4E0D\u4E00\u81F4\u6216\u5E73\u53F0\u4E0D\u7B26\uFF0C\u8BF7\u5148\u6838\u5BF9\u6765\u6E90\u8BB0\u5F55\u3002");
+  }
+  return ref;
+}
 function decodeHtmlBytes(bytes, contentType) {
   const legacyCharset = /^(?:gb18030|gbk|gb2312)$/i;
   const httpCharset = /\bcharset\s*=\s*["']?([\w-]+)/i.exec(contentType ?? "")?.[1];
@@ -2057,7 +2068,7 @@ function isEmpty(value) {
   return value === void 0 || value === null || typeof value === "string" && value.trim() === "" || Array.isArray(value) && value.length === 0;
 }
 function isManualField(source, field) {
-  return source.acquisition === "manual" || source.evidence[field]?.startsWith("manual:") === true;
+  return source.acquisition === "manual" || source.evidence?.[field]?.startsWith("manual:") === true;
 }
 function isMissingSourceField(source, field) {
   return isEmpty(source[field]) || field === "serialization_status" && source[field] === "unknown";
@@ -2076,7 +2087,7 @@ function mergeSnapshot(previous, incoming) {
     ...previous,
     ...incoming,
     authors: [...incoming.authors],
-    evidence: { ...previous?.evidence, ...incoming.evidence },
+    evidence: { ...incoming.evidence },
     warnings: [...incoming.warnings]
   };
   const retainedFields = { ...previous?.retained_fields };
@@ -2096,14 +2107,13 @@ function mergeSnapshot(previous, incoming) {
       }
       if (acquisition) retainedAcquisitions[field] = acquisition;
       else delete retainedAcquisitions[field];
-      if (previous.evidence[field] !== void 0) snapshot.evidence[field] = previous.evidence[field];
-      else if (previous.acquisition === "manual") snapshot.evidence[field] = "manual:\u7528\u6237\u624B\u5DE5\u5F55\u5165";
+      if (previous.evidence?.[field] !== void 0) snapshot.evidence[field] = previous.evidence[field];
+      else if (acquisition === "manual") snapshot.evidence[field] = "manual:\u7528\u6237\u624B\u5DE5\u5F55\u5165";
+      else delete snapshot.evidence[field];
     } else {
       delete retainedFields[field];
       delete retainedAcquisitions[field];
-      if (!isMissingSourceField(incoming, field) && incoming.evidence[field] === void 0) {
-        delete snapshot.evidence[field];
-      }
+      if (isMissingSourceField(incoming, field)) delete snapshot.evidence[field];
     }
   }
   if (Object.keys(retainedFields).length) snapshot.retained_fields = retainedFields;
@@ -2246,6 +2256,13 @@ function manualFrontmatter(draft, uid) {
 }
 
 // src/importer.ts
+var coverExtensions = {
+  "image/jpeg": "jpg",
+  "image/png": "png",
+  "image/webp": "webp",
+  "image/gif": "gif",
+  "image/avif": "avif"
+};
 function folderPath(value) {
   const path = value.trim().replace(/\\/g, "/");
   if (path.startsWith("/") || /[:*?"<>|\u0000-\u001f]/.test(path) || path.split("/").some((p) => p === ".." || p === ".")) {
@@ -2270,8 +2287,8 @@ var Importer = class {
     this.app = app;
     this.settings = settings;
     this.queue = Promise.resolve();
-    this.recent = /* @__PURE__ */ new Map();
-    this.recentManual = /* @__PURE__ */ new WeakMap();
+    // Bridge writes until Obsidian replaces the cached frontmatter for that file.
+    this.pending = /* @__PURE__ */ new WeakMap();
   }
   async fetch(input) {
     const ref = parseBookUrl(input);
@@ -2291,7 +2308,8 @@ var Importer = class {
     return parseSourceHtml(html, ref, "remote");
   }
   import(metadata, target, options = {}) {
-    return this.enqueue(() => this.write(metadata, target, options.createSeparate));
+    const submitted = structuredClone(metadata);
+    return this.enqueue(() => this.write(submitted, target, options));
   }
   enqueue(write) {
     const next = this.queue.then(write);
@@ -2300,8 +2318,10 @@ var Importer = class {
   }
   cachedFrontmatter(file) {
     const cached = this.app.metadataCache.getFileCache(file)?.frontmatter;
-    if (cached) this.recentManual.delete(file);
-    return cached ?? this.recentManual.get(file);
+    const pending = this.pending.get(file);
+    if (pending && cached === pending.before) return pending.saved;
+    this.pending.delete(file);
+    return cached;
   }
   prepareManual(draft) {
     const result = normalizeManualWork(draft);
@@ -2339,7 +2359,7 @@ var Importer = class {
 ${(0, import_obsidian.stringifyYaml)(fm)}---
 
 ${this.initialBody(fm, void 0, coverLink)}`);
-      this.recentManual.set(file, fm);
+      this.pending.set(file, { saved: fm });
       return file;
     });
   }
@@ -2349,40 +2369,34 @@ ${this.initialBody(fm, void 0, coverLink)}`);
   /** Exact source ownership takes precedence over title/author candidates. */
   previewMatches(metadata) {
     const warnings = [];
-    const exact = this.findMatches(metadata, warnings);
-    if (exact.length > 1) throw new Error(`\u540C\u4E00\u6765\u6E90\u5DF2\u5173\u8054\u591A\u4E2A\u6587\u4EF6\uFF0C\u8BF7\u5148\u6574\u7406\uFF1A${exact.map((f) => f.path).join("\uFF1B")}`);
-    if (exact[0]) return { exact: exact[0], candidates: [], warnings };
-    const candidates = this.app.vault.getMarkdownFiles().filter((file) => {
-      const local = this.cachedFrontmatter(file);
-      if (!local || !matchesTitle(local.title, metadata.title)) return false;
-      try {
-        const sources = getSources(local);
-        return matchesWork(local, metadata) || local.type === "work" && local.media === "webnovel" && !sources.length && hasNoAuthors(local.authors);
-      } catch {
-        return false;
-      }
-    }).sort((a, b) => a.path.localeCompare(b.path));
-    return { candidates, warnings };
-  }
-  findMatches(ref, warnings) {
-    const key = sourceKey(ref);
-    const matches = /* @__PURE__ */ new Set();
-    const recent = this.recent.get(key);
-    if (recent && this.app.vault.getAbstractFileByPath(recent.path) === recent) matches.add(recent);
+    const exact = [];
+    const candidates = [];
+    const key = sourceKey(metadata);
     for (const file of this.app.vault.getMarkdownFiles()) {
+      const local = this.cachedFrontmatter(file);
+      if (!local) continue;
+      let sources;
       try {
-        if (this.sources(file).some((s) => sourceKey(s) === key)) matches.add(file);
+        sources = getSources(local);
       } catch {
-        const state = this.app.metadataCache.getFileCache(file)?.frontmatter?.webnovel_import;
-        const rawSources = state && typeof state === "object" ? state.sources : void 0;
-        if (Array.isArray(rawSources) && rawSources.some((s) => s?.provider === ref.provider && s?.id === ref.id)) {
+        const state = local.webnovel_import;
+        const raw = state && typeof state === "object" && "sources" in state ? state.sources : void 0;
+        if (Array.isArray(raw) && raw.some((s) => s?.provider === metadata.provider && s?.id === metadata.id)) {
           if (isCoreManaged(state)) throw new Error(`${file.path} \u5DF2\u7531 Media Core \u6258\u7BA1\u3002\u8BF7\u628A\u91C7\u96C6\u7ED3\u679C\u5BFC\u51FA\u5230 Media Core\u3002`);
           throw new Error(`${file.path} \u5DF2\u8BB0\u5F55\u6B64\u6765\u6E90\uFF0C\u4F46\u63D2\u4EF6\u6570\u636E\u683C\u5F0F\u4E0D\u517C\u5BB9\u6216\u6709\u8BEF\uFF1B\u8BF7\u5148\u68C0\u67E5\u8BE5\u6587\u4EF6\u3002`);
         }
         if (!isCoreManaged(state)) warnings.push(`${file.path} \u7684\u6765\u6E90\u533A\u683C\u5F0F\u4E0D\u517C\u5BB9\uFF0C\u672A\u53C2\u4E0E\u672C\u6B21\u81EA\u52A8\u53BB\u91CD\u68C0\u67E5\u3002`);
+        continue;
+      }
+      if (sources.some((source) => sourceKey(source) === key)) {
+        exact.push(file);
+      } else if (matchesWork(local, metadata) || local.type === "work" && local.media === "webnovel" && !sources.length && hasNoAuthors(local.authors) && matchesTitle(local.title, metadata.title)) {
+        candidates.push(file);
       }
     }
-    return [...matches];
+    if (exact.length > 1) throw new Error(`\u540C\u4E00\u6765\u6E90\u5DF2\u5173\u8054\u591A\u4E2A\u6587\u4EF6\uFF0C\u8BF7\u5148\u6574\u7406\uFF1A${exact.map((f) => f.path).join("\uFF1B")}`);
+    if (exact[0]) return { exact: exact[0], candidates: [], warnings };
+    return { candidates: candidates.sort((a, b) => a.path.localeCompare(b.path)), warnings };
   }
   async ensureFolder(path) {
     if (!path) return;
@@ -2394,32 +2408,48 @@ ${this.initialBody(fm, void 0, coverLink)}`);
       if (!existing) await this.app.vault.createFolder(partial);
     }
   }
-  async cover(metadata, warnings) {
+  async cover(metadata, warnings, confirmDestination) {
     if (!metadata.cover_url || !this.settings().downloadCovers) return metadata.cover_url;
-    try {
-      const response = await (0, import_obsidian.requestUrl)({ url: metadata.cover_url, throw: false });
-      const mime = Object.entries(response.headers).find(([key]) => key.toLowerCase() === "content-type")?.[1].split(";")[0].trim().toLowerCase();
-      const ext = { "image/jpeg": "jpg", "image/png": "png", "image/webp": "webp", "image/gif": "gif", "image/avif": "avif" }[mime ?? ""];
-      if (response.status !== 200 || !ext) throw new Error("\u5C01\u9762\u54CD\u5E94\u4E0D\u662F\u652F\u6301\u7684\u56FE\u7247");
-      const folder = folderPath(this.settings().coverFolder);
-      await this.ensureFolder(folder);
-      const path = (0, import_obsidian.normalizePath)(`${folder ? `${folder}/` : ""}${metadata.provider}-${metadata.id}-${hash(metadata.cover_url)}.${ext}`);
-      const existing = this.app.vault.getAbstractFileByPath(path);
-      if (!existing) await this.app.vault.createBinary(path, response.arrayBuffer);
-      else if (!(existing instanceof import_obsidian.TFile)) throw new Error("\u5C01\u9762\u4F4D\u7F6E\u88AB\u540C\u540D\u76EE\u5F55\u5360\u7528");
-      return path;
-    } catch (error) {
+    const fallback = (error) => {
       warnings.push(`\u5C01\u9762\u672A\u4E0B\u8F7D\uFF0C\u4FDD\u7559\u539F\u59CB\u56FE\u7247\u94FE\u63A5\uFF1A${error instanceof Error ? error.message : String(error)}`);
       return void 0;
+    };
+    let path;
+    let bytes;
+    try {
+      const folder = folderPath(this.settings().coverFolder);
+      const base = (0, import_obsidian.normalizePath)(`${folder ? `${folder}/` : ""}${metadata.provider}-${metadata.id}-${hash(metadata.cover_url)}`);
+      for (const extension of Object.values(coverExtensions)) {
+        const path2 = `${base}.${extension}`;
+        if (this.app.vault.getAbstractFileByPath(path2) instanceof import_obsidian.TFile) return path2;
+      }
+      const response = await (0, import_obsidian.requestUrl)({ url: metadata.cover_url, throw: false });
+      const mime = Object.entries(response.headers).find(([key]) => key.toLowerCase() === "content-type")?.[1].split(";")[0].trim().toLowerCase();
+      const ext = coverExtensions[mime ?? ""];
+      if (response.status !== 200 || !ext) throw new Error("\u5C01\u9762\u54CD\u5E94\u4E0D\u662F\u652F\u6301\u7684\u56FE\u7247");
+      await this.ensureFolder(folder);
+      path = `${base}.${ext}`;
+      const existing = this.app.vault.getAbstractFileByPath(path);
+      if (existing instanceof import_obsidian.TFile) return path;
+      if (existing) throw new Error("\u5C01\u9762\u4F4D\u7F6E\u88AB\u540C\u540D\u76EE\u5F55\u5360\u7528");
+      bytes = response.arrayBuffer;
+    } catch (error) {
+      return fallback(error);
+    }
+    confirmDestination();
+    try {
+      await this.app.vault.createBinary(path, bytes);
+      return path;
+    } catch (error) {
+      return fallback(error);
     }
   }
-  async write(metadata, explicitTarget, createSeparate = false) {
-    if (!metadata.title.trim()) throw new Error("\u8BF7\u586B\u5199\u4F5C\u54C1\u6807\u9898\u3002");
+  planWrite(metadata, explicitTarget, createSeparate = false) {
     if (explicitTarget && this.app.vault.getAbstractFileByPath(explicitTarget.path) !== explicitTarget) {
       throw new Error("\u76EE\u6807\u7B14\u8BB0\u5DF2\u79FB\u52A8\u6216\u5220\u9664\uFF0C\u8BF7\u91CD\u65B0\u9009\u62E9\u3002");
     }
     const plan = this.previewMatches(metadata);
-    const warnings = [...metadata.warnings, ...plan.warnings];
+    if (createSeparate && plan.exact) throw new Error(`\u6B64\u6765\u6E90\u5DF2\u5173\u8054 ${plan.exact.path}\uFF0C\u8BF7\u91CD\u65B0\u9884\u89C8\u3002`);
     if (explicitTarget && plan.exact && plan.exact !== explicitTarget) {
       throw new Error(`\u6B64\u6765\u6E90\u5DF2\u7ECF\u5173\u8054 ${plan.exact.path}\uFF0C\u672C\u6B21\u672A\u6539\u52A8\u5176\u4ED6\u6587\u4EF6\u3002`);
     }
@@ -2427,33 +2457,61 @@ ${this.initialBody(fm, void 0, coverLink)}`);
     if (!target && plan.candidates.length && !createSeparate) {
       throw new Error(`\u53D1\u73B0\u53EF\u80FD\u5DF2\u5B58\u5728\u7684\u4F5C\u54C1\uFF0C\u8BF7\u5355\u72EC\u9884\u89C8\u5E76\u9009\u62E9\u5173\u8054\u6216\u72EC\u7ACB\u521B\u5EFA\uFF1A${plan.candidates.map((f) => f.path).join("\uFF1B")}`);
     }
-    if (target) {
-      if (typeof import_obsidian.getFrontMatterInfo === "function") {
-        const current = (0, import_obsidian.getFrontMatterInfo)(await this.app.vault.read(target));
-        if (current.exists) getSources((0, import_obsidian.parseYaml)(current.frontmatter) ?? {});
-      } else {
-        this.sources(target);
+    return { target, exact: plan.exact, warnings: plan.warnings };
+  }
+  async write(metadata, explicitTarget, { createSeparate, requireExistingSource }) {
+    if (!metadata.title.trim()) throw new Error("\u8BF7\u586B\u5199\u4F5C\u54C1\u6807\u9898\u3002");
+    const plan = this.planWrite(metadata, explicitTarget, createSeparate);
+    const { target } = plan;
+    const warnings = [...metadata.warnings, ...plan.warnings];
+    const confirmDestination = () => {
+      if (this.planWrite(metadata, explicitTarget, createSeparate).target !== target) {
+        throw new Error("\u6B64\u6765\u6E90\u7684\u5F52\u5C5E\u5DF2\u53D8\u5316\uFF0C\u8BF7\u91CD\u65B0\u9884\u89C8\u540E\u4FDD\u5B58\u3002");
       }
+    };
+    const checkTarget = (frontmatter) => {
+      const sources = getSources(frontmatter);
+      if ((requireExistingSource || plan.exact) && !sources.some((source) => sourceKey(source) === sourceKey(metadata))) {
+        throw new Error("\u76EE\u6807\u7B14\u8BB0\u5DF2\u79FB\u9664\u6B64\u6765\u6E90\uFF0C\u8BF7\u91CD\u65B0\u9884\u89C8\u540E\u9009\u62E9\u5173\u8054\u76EE\u6807\u3002");
+      }
+    };
+    const options = { uid: `work-${crypto.randomUUID()}`, summaryLength: this.settings().summaryLength };
+    let useCover = Boolean(metadata.cover_url);
+    if (target) {
+      let current;
+      if (typeof import_obsidian.getFrontMatterInfo === "function") {
+        const info = (0, import_obsidian.getFrontMatterInfo)(await this.app.vault.read(target));
+        current = info.exists ? (0, import_obsidian.parseYaml)(info.frontmatter) ?? {} : {};
+      } else {
+        current = this.cachedFrontmatter(target) ?? {};
+      }
+      checkTarget(current);
+      if (useCover) useCover = upsertFrontmatter(current, metadata, options).adopted.includes("cover");
     }
-    const cover = await this.cover(metadata, warnings);
-    const options = { uid: `work-${crypto.randomUUID()}`, cover, summaryLength: this.settings().summaryLength };
+    const cover = useCover ? await this.cover(metadata, warnings, confirmDestination) : void 0;
     let adopted = [];
     let preserved = [];
     if (target) {
+      confirmDestination();
+      const before = this.app.metadataCache.getFileCache(target)?.frontmatter;
+      let saved;
       await this.app.fileManager.processFrontMatter(target, (frontmatter) => {
+        checkTarget(frontmatter);
         const localCover = typeof frontmatter.cover === "string" && !/^https?:\/\//i.test(frontmatter.cover) && this.app.vault.getAbstractFileByPath(frontmatter.cover) instanceof import_obsidian.TFile ? frontmatter.cover : void 0;
-        const retainedCover = !cover && metadata.cover_url && localCover ? localCover : cover;
+        const retainedCover = !cover && useCover && localCover ? localCover : cover;
         const result2 = upsertFrontmatter(frontmatter, metadata, { ...options, cover: retainedCover });
         Object.assign(frontmatter, result2.frontmatter);
+        saved = result2.frontmatter;
         adopted = result2.adopted;
         preserved = result2.preserved;
       });
-      this.recent.set(sourceKey(metadata), target);
+      this.pending.set(target, { before, saved });
       return { file: target, created: false, adopted, preserved, warnings };
     }
-    const result = upsertFrontmatter({}, metadata, options);
+    const result = upsertFrontmatter({}, metadata, { ...options, cover });
     const folder = folderPath(this.settings().outputFolder);
     await this.ensureFolder(folder);
+    confirmDestination();
     const base = `${folder ? `${folder}/` : ""}${fileStem(metadata.title)}`;
     let path = `${base}.md`;
     if (this.app.vault.getAbstractFileByPath(path)) path = `${base} (${metadata.provider}-${metadata.id}).md`;
@@ -2463,7 +2521,7 @@ ${this.initialBody(fm, void 0, coverLink)}`);
 ${(0, import_obsidian.stringifyYaml)(result.frontmatter)}---
 
 ${body}`);
-    this.recent.set(sourceKey(metadata), file);
+    this.pending.set(file, { saved: result.frontmatter });
     return { file, created: true, adopted: result.adopted, preserved: result.preserved, warnings };
   }
   initialBody(frontmatter, metadata, coverLink) {
@@ -2512,10 +2570,7 @@ function chapterUpdate(source, locator) {
   return optionalValue(source.last_updated_at.replace(/^(\d{4}-\d\d-\d\d)\s+(?=\d\d:)/, "$1T"), import_media_source_v2.normalizeDisplayTime);
 }
 function toMediaCoreSource(source, { archive = false, now = () => (/* @__PURE__ */ new Date()).toISOString() } = {}) {
-  const ref = parseBookUrl(source.url);
-  if (ref.id !== source.id || ref.provider !== source.provider) {
-    throw new Error("\u6765\u6E90\u7684\u4F5C\u54C1\u94FE\u63A5\u4E0E ID \u4E0D\u4E00\u81F4\uFF0C\u65E0\u6CD5\u5BFC\u51FA\u3002");
-  }
+  const ref = storedBookRef(source);
   const locators = Object.fromEntries(Object.entries(source.evidence ?? {}).filter(([, value]) => typeof value === "string"));
   const acquisition = ["remote", "html", "browser", "manual"].includes(source.acquisition) ? source.acquisition : void 0;
   const currentTime = optionalValue(source.fetched_at, import_media_source_v2.normalizeTimestamp);
@@ -2531,7 +2586,10 @@ function toMediaCoreSource(source, { archive = false, now = () => (/* @__PURE__ 
     const isManual = acquisition === "manual" || locator?.startsWith("manual:");
     const retainedAt = source.retained_fields?.[key];
     const priorAcquisition = source.retained_field_acquisitions?.[key];
-    if (retainedAt !== void 0 && (archive || !locator?.startsWith("manual:"))) {
+    if (retainedAt !== void 0) {
+      if (locator?.startsWith("manual:") && priorAcquisition !== "manual") {
+        return { state: "retained", basis: "manual-entry", locator };
+      }
       const basis = priorAcquisition === "remote" || priorAcquisition === "browser" ? "source-observation" : priorAcquisition === "manual" ? "manual-entry" : "local-document-read";
       const observed_at = basis !== "local-document-read" ? optionalValue(retainedAt, import_media_source_v2.normalizeTimestamp) : void 0;
       return { state: "retained", basis, ...observed_at ? { observed_at } : {}, ...locator ? { locator } : {} };
@@ -2789,7 +2847,10 @@ var SingleImportModal = class extends import_obsidian2.Modal {
     const readForm = () => {
       if (yearText && (!/^\d{4}$/.test(yearText) || Number(yearText) === 0)) throw new Error("\u5E74\u4EFD\u8BF7\u586B\u56DB\u4F4D\u6570\u5B57\uFF0C\u672A\u77E5\u65F6\u7559\u7A7A\u3002");
       set("first_published_year", yearText ? Number(yearText) : void 0);
-      if (edited.cover_url && !/^https?:\/\//i.test(edited.cover_url)) throw new Error("\u5C01\u9762\u94FE\u63A5\u987B\u4E3A http \u6216 https \u5730\u5740\u3002");
+      if (edited.cover_url) {
+        if (!isHttpUrl(edited.cover_url)) throw new Error("\u5C01\u9762\u8BF7\u586B\u5199\u5B8C\u6574\u4E14\u4E0D\u542B\u8D26\u53F7\u5BC6\u7801\u7684 HTTP \u6216 HTTPS \u56FE\u7247\u5730\u5740\u3002");
+        edited.cover_url = new URL(edited.cover_url).href;
+      }
       if (!edited.title.trim()) throw new Error("\u8BF7\u586B\u5199\u4F5C\u54C1\u6807\u9898\u3002");
     };
     const route = this.plugin.importRoute();
@@ -2831,12 +2892,14 @@ var SingleImportModal = class extends import_obsidian2.Modal {
     }
     const matchArea = this.form.createDiv({ cls: "webnovel-matches" });
     let selected;
+    let exact;
     let createSeparate = false;
     let unresolved = false;
     let matchError;
     updateMatches = () => {
       matchArea.empty();
       selected = void 0;
+      exact = void 0;
       createSeparate = false;
       unresolved = false;
       matchError = void 0;
@@ -2845,6 +2908,7 @@ var SingleImportModal = class extends import_obsidian2.Modal {
         const plan = this.plugin.importer.previewMatches(edited);
         for (const warning of plan.warnings) matchArea.createEl("p", { text: warning });
         if (plan.exact) {
+          exact = plan.exact;
           matchArea.createEl("p", { text: `\u5DF2\u6709\u76F8\u540C\u6765\u6E90\uFF0C\u5C06\u66F4\u65B0\uFF1A${plan.exact.path}` });
           return;
         }
@@ -2880,7 +2944,11 @@ var SingleImportModal = class extends import_obsidian2.Modal {
         if (matchError) throw new Error(matchError);
         if (unresolved) throw new Error("\u8BF7\u5148\u9009\u62E9\u5173\u8054\u5DF2\u6709\u4F5C\u54C1\u6216\u72EC\u7ACB\u521B\u5EFA\u3002");
         this.status.setText("\u6B63\u5728\u4FDD\u5B58\u4F5C\u54C1\u8D44\u6599\u2026");
-        const result = await this.plugin.importer.import(edited, this.target ?? selected, { createSeparate });
+        const result = await this.plugin.importer.import(
+          edited,
+          this.target ?? exact ?? selected,
+          { createSeparate, requireExistingSource: !!exact }
+        );
         this.initial?.onAccepted?.();
         new import_obsidian2.Notice(`${result.created ? "\u5DF2\u521B\u5EFA" : "\u5DF2\u66F4\u65B0"}\uFF1A${result.file.basename}${result.warnings.length ? `
 ${result.warnings.join("\n")}` : ""}`, 8e3);
@@ -3054,7 +3122,7 @@ var BatchImportModal = class extends import_obsidian2.Modal {
 
 // src/browser-capture.ts
 function browserCaptureBundle() {
-  return '"use strict";var WebnovelBrowser=(()=>{var C=Object.defineProperty;var ae=Object.getOwnPropertyDescriptor;var se=Object.getOwnPropertyNames;var ce=Object.prototype.hasOwnProperty;var de=(t,r)=>{for(var e in r)C(t,e,{get:r[e],enumerable:!0})},ue=(t,r,e,o)=>{if(r&&typeof r=="object"||typeof r=="function")for(let n of se(r))!ce.call(t,n)&&n!==e&&C(t,n,{get:()=>r[n],enumerable:!(o=ae(r,n))||o.enumerable});return t};var pe=t=>ue(C({},"__esModule",{value:!0}),t);var we={};de(we,{capture:()=>ge,prepareSearchPage:()=>ne,readSearchWork:()=>ie});var d=t=>t?.replace(/\\u00a0/g," ").replace(/[\\t ]+/g," ").trim()||void 0;function c(t,r){return d(t.querySelector(r)?.textContent)}function k(t,r){let e=t.querySelector(r);if(!e)return;let o=e.cloneNode(!0);return o.querySelectorAll("br").forEach(n=>n.replaceWith(`\n`)),o.querySelectorAll("script, style").forEach(n=>n.remove()),d(o.textContent?.replace(/\\r\\n?/g,`\n`).replace(/[\\t ]*\\n[\\t ]*/g,`\n`))}function l(t,r){return d(t.querySelector(`meta[property="${r}"], meta[name="${r}"]`)?.getAttribute("content"))}function m(t,r){if(t?.trim())try{let e=new URL(t.trim(),r);return["http:","https:"].includes(e.protocol)&&!e.username&&!e.password?e.href:void 0}catch{return}}function g(t){if(t){if(/\u5B8C\u7ED3|\u5B8C\u672C|\u5DF2\u5B8C\u6210/.test(t))return"completed";if(/\u6682\u505C|\u505C\u66F4|\u65AD\u66F4/.test(t))return"paused";if(/\u8FDE\u8F7D/.test(t))return"ongoing"}}function y(t,r,e){let o=[],n=(i,a)=>{if(i)try{o.push({book:e(new URL(i,r.url).href),evidence:a})}catch{}};n(t.querySelector(\'link[rel="canonical"]\')?.getAttribute("href"),\'link[rel="canonical"]\');for(let i of["og:url","og:novel:book_url","og:novel:read_url"])n(l(t,i),`meta ${i}`);return{identities:o,addUrl:n}}function M(t,r){if(!t.length)throw new Error("\\u672A\\u8BC6\\u522B\\u5230\\u53EF\\u6838\\u5BF9\\u7684\\u4F5C\\u54C1\\u6807\\u8BC6\\uFF0C\\u4E0D\\u80FD\\u5C06\\u9875\\u9762\\u8D44\\u6599\\u7ED1\\u5B9A\\u5230\\u8F93\\u5165\\u94FE\\u63A5\\uFF1B\\u8BF7\\u63D0\\u4F9B\\u5B8C\\u6574\\u4F5C\\u54C1\\u8BE6\\u60C5\\u9875\\u6216\\u4F7F\\u7528\\u624B\\u52A8\\u5EFA\\u6863\\u3002");for(let{book:e}of t)if(e.provider!==r.provider||e.id!==r.id)throw new Error("\\u9875\\u9762\\u6807\\u8BC6\\u4E0E\\u8F93\\u5165\\u7684\\u4F5C\\u54C1\\u94FE\\u63A5\\u4E0D\\u4E00\\u81F4\\uFF0C\\u8BF7\\u6838\\u5BF9\\u94FE\\u63A5\\u548C HTML \\u6587\\u4EF6\\u3002");return t.map(e=>e.evidence).join("\\uFF1B")}var I={provider:"qidian",name:"\\u8D77\\u70B9\\u4E2D\\u6587\\u7F51",recoveryHint:"\\u8BF7\\u6B63\\u5E38\\u6253\\u5F00\\u4F5C\\u54C1\\u9875\\uFF0C\\u4F7F\\u7528\\u8BBE\\u7F6E\\u4E2D\\u7684\\u6D4F\\u89C8\\u5668\\u91C7\\u96C6\\u4E66\\u7B7E\\uFF0C\\u6216\\u9009\\u62E9\\u53E6\\u5B58\\u7684 HTML \\u6587\\u4EF6\\u3002",browserCapture:!0,matchUrl(t){let e=(t.hostname==="book.qidian.com"?/^\\/info\\/(\\d+)\\/?$/:["www.qidian.com","m.qidian.com"].includes(t.hostname)?/^\\/book\\/(\\d+)\\/?$/:void 0)?.exec(t.pathname)?.[1];return e?{provider:"qidian",id:e,url:`https://www.qidian.com/book/${e}/`}:void 0},identities(t,r,e){let{identities:o}=y(t,r,e),n=t.querySelector("#book-detail #bookImg")?.getAttribute("data-bid");return n&&/^\\d+$/.test(n)&&o.push({book:{...r,id:n},evidence:"#book-detail #bookImg[data-bid]"}),o},parse(t,r){let e={title:"",authors:[],evidence:{},warnings:[]},o=t.querySelector("#book-detail .book-info-top"),n=o?c(o,"#bookName"):void 0,i=o?d(c(o,".book-meta .author")?.replace(/^\u4F5C\u8005\\s*[\uFF1A:]\\s*/,"")):void 0;e.title=n||l(t,"og:novel:book_name")||"";let a=i||l(t,"og:novel:author");a&&(e.authors=[a]);let u=k(t,"#book-intro-detail");e.description=u||l(t,"og:novel:description")||l(t,"og:description");let s=t.querySelector("#book-detail #bookImg"),p=s?.getAttribute("data-bid")===r.id?m(s.querySelector("img")?.getAttribute("src"),r.url):void 0;e.cover_url=p||m(l(t,"og:image"),r.url);let w=o?Array.from(o.querySelectorAll(".book-attribute a")).map(v=>d(v.textContent)).filter(v=>!!v):[],q=l(t,"og:novel:category");w.length?e.tags=[...new Set(w)]:q&&(e.tags=[q]);let f=o?Array.from(o.querySelectorAll(".book-attribute span")).map(v=>g(d(v.textContent))).find(v=>v!==void 0):void 0;e.serialization_status=f||g(l(t,"og:novel:status"));let b=(o?Array.from(o.querySelectorAll(".count cite")).find(v=>d(v.textContent)==="\\u5B57"):void 0)?.previousElementSibling,L=b?.tagName.toLowerCase()==="em"&&d(b.textContent)?`${d(b.textContent)}\\u5B57`:void 0;e.word_count_text=L||l(t,"og:novel:word_count");let T=o?d(c(o,".book-meta .update-time")?.replace(/^\u66F4\u65B0\u65F6\u95F4\\s*[\uFF1A:]\\s*/,"")):void 0,P=o?d(c(o,".book-latest-chapter")?.replace(/^\u6700\u65B0\u7AE0\u8282\\s*[\uFF1A:]\\s*/,"")):void 0;return e.last_updated_at=T||l(t,"og:novel:update_time"),e.latest_chapter=P||l(t,"og:novel:latest_chapter_name"),e.evidence.title=n?"#book-detail .book-info-top #bookName":"meta og:novel:book_name",e.evidence.authors=i?"#book-detail .book-info-top .book-meta .author":"meta og:novel:author",e.description&&(e.evidence.description=u?"#book-intro-detail\\uFF1B\\u4FDD\\u7559br\\u6362\\u884C":"meta og:novel:description / og:description"),e.cover_url&&(e.evidence.cover_url=p?"#book-detail #bookImg[data-bid\\u4E0E\\u4F5C\\u54C1ID\\u4E00\\u81F4] img[src]":"meta og:image"),e.tags&&(e.evidence.tags=w.length?"#book-detail .book-info-top .book-attribute a":"meta og:novel:category"),e.serialization_status&&(e.evidence.serialization_status=f?"#book-detail .book-info-top .book-attribute span":"meta og:novel:status"),e.word_count_text&&(e.evidence.word_count_text=L?"#book-detail .book-info-top .count\\uFF1B\\u4EC5\\u53D6\\u5B57\\u6570\\uFF0C\\u4FDD\\u7559\\u663E\\u793A\\u7CBE\\u5EA6":"meta og:novel:word_count"),e.last_updated_at&&(e.evidence.last_updated_at=T?"#book-detail .book-info-top .update-time\\uFF1B\\u975E\\u9996\\u53D1\\u65E5\\u671F":"meta og:novel:update_time\\uFF1B\\u975E\\u9996\\u53D1\\u65E5\\u671F"),e.latest_chapter&&(e.evidence.latest_chapter=P?"#book-detail .book-info-top .book-latest-chapter":"meta og:novel:latest_chapter_name"),e}};function le(t,r,e){for(let n of Array.from(t.querySelectorAll(\'script[type="application/ld+json"]\'))){let i;try{let p=JSON.parse(n.textContent||"");if(!p||typeof p!="object"||Array.isArray(p))continue;i=p}catch{continue}if(typeof i["@id"]!="string")continue;let a;try{a=e(i["@id"])}catch{continue}if(a.provider!==r.provider||a.id!==r.id)continue;let u=i.images??i.image,s=Array.isArray(u)?u:[u];for(let p of s){if(typeof p!="string")continue;let w=m(p,r.url);if(w)return{url:w,evidence:"\\u4F5C\\u54C1\\u9875 JSON-LD images/image\\uFF0C@id \\u4E0E\\u4F5C\\u54C1\\u94FE\\u63A5\\u4E00\\u81F4"}}}let o=m(t.querySelector(".page-header-info .book-cover-img")?.getAttribute("src"),r.url);if(!(!o||new URL(o).pathname.includes("/novel-static/5cb03bd354145bc7815a5e09d4b15cfc")))return{url:o,evidence:"\\u4F5C\\u54C1\\u9875 .page-header-info .book-cover-img[src]\\uFF0C\\u5DF2\\u6392\\u9664\\u5DF2\\u77E5\\u52A0\\u8F7D\\u5360\\u4F4D\\u56FE"}}var z={provider:"fanqie",name:"\\u756A\\u8304\\u5C0F\\u8BF4",recoveryHint:"\\u53EF\\u5728\\u6D4F\\u89C8\\u5668\\u6B63\\u5E38\\u6253\\u5F00\\u540E\\u9009\\u62E9\\u53E6\\u5B58\\u7684 HTML \\u6587\\u4EF6\\uFF0C\\u6216\\u624B\\u52A8\\u8865\\u586B\\u3002",matchUrl(t){let r=t.hostname==="fanqienovel.com"?/^\\/page\\/(\\d+)\\/?$/.exec(t.pathname)?.[1]:void 0;return r?{provider:"fanqie",id:r,url:`https://fanqienovel.com/page/${r}`}:void 0},identities(t,r,e){let{identities:o,addUrl:n}=y(t,r,e);if(!o.length)for(let i of Array.from(t.querySelectorAll(\'script[type="application/ld+json"]\'))){let a;try{a=JSON.parse(i.textContent||"")}catch{continue}let u=Array.isArray(a)?a:[a];for(let s of u)s&&typeof s=="object"&&typeof s["@id"]=="string"&&n(s["@id"],"\\u4F5C\\u54C1\\u9875 JSON-LD \\u9876\\u5C42 @id")}return o},parse(t,r,e){let o={title:"",authors:[],evidence:{},warnings:[]},n=t.querySelector(".page-header-info");o.title=n&&c(n,".info-name h1")||"";let i=n&&c(n,".author-name-text");i&&(o.authors=[i]);let a=le(t,r,e);return a&&(o.cover_url=a.url,o.evidence.cover_url=a.evidence),n&&(o.tags=Array.from(n.querySelectorAll(".info-label-grey")).map(u=>d(u.textContent)).filter(u=>!!u),o.serialization_status=g(c(n,".info-label-yellow")),o.word_count_text=c(n,".info-count-word")?.replace(/\\s/g,""),o.last_updated_at=c(n,".info-last-time"),o.latest_chapter=c(n,".info-last-title")?.replace(/^\u6700\u8FD1\u66F4\u65B0\\s*[\uFF1A:]\\s*/,"")),o.description=c(t,".page-body .page-abstract-content"),o.evidence.title="\\u4F5C\\u54C1\\u9875 .page-header-info .info-name h1",o.evidence.authors="\\u4F5C\\u54C1\\u9875 .page-header-info .author-name-text",o.description&&(o.evidence.description="\\u4F5C\\u54C1\\u9875 .page-body .page-abstract-content"),o.tags?.length&&(o.evidence.tags="\\u4F5C\\u54C1\\u9875 .page-header-info .info-label-grey"),o.serialization_status&&(o.evidence.serialization_status="\\u4F5C\\u54C1\\u9875 .info-label-yellow"),o.word_count_text&&(o.evidence.word_count_text="\\u4F5C\\u54C1\\u9875 .info-count-word\\uFF1B\\u4FDD\\u7559\\u7F51\\u7AD9\\u663E\\u793A\\u7CBE\\u5EA6"),o.last_updated_at&&(o.evidence.last_updated_at="\\u4F5C\\u54C1\\u9875 .info-last-time\\uFF1B\\u5E73\\u53F0\\u539F\\u59CB\\u663E\\u793A\\u65F6\\u95F4\\uFF0C\\u975E\\u9996\\u53D1\\u65E5\\u671F"),o.latest_chapter&&(o.evidence.latest_chapter="\\u4F5C\\u54C1\\u9875 .info-last-title"),o}};var h=".book-information",F=".wrap-txt > .title > .txt",H=".sub-title .txt",R=".update-info .update-chapter-title a",N=".update-info .update-time",O=".book-introduction .intro",W={provider:"qimao",name:"\\u4E03\\u732B\\u4E2D\\u6587\\u7F51",recoveryHint:"\\u8BF7\\u6B63\\u5E38\\u6253\\u5F00\\u4F5C\\u54C1\\u9875\\uFF0C\\u4F7F\\u7528\\u6D4F\\u89C8\\u5668\\u91C7\\u96C6\\u4E66\\u7B7E\\uFF0C\\u6216\\u9009\\u62E9\\u53E6\\u5B58\\u7684 HTML \\u6587\\u4EF6\\u3002",browserCapture:!0,matchUrl(t){let r=t.hostname==="www.qimao.com"?/^\\/shuku\\/(\\d+)\\/?$/.exec(t.pathname)?.[1]:void 0;return r?{provider:"qimao",id:r,url:`https://www.qimao.com/shuku/${r}/`}:void 0},identities(t,r,e){let{identities:o,addUrl:n}=y(t,r,e),i=t.querySelector(`${h} ${R}`)?.getAttribute("href");if(i)try{let a=new URL(i,r.url),u=/^\\/shuku\\/(\\d+)-\\d+\\/?$/.exec(a.pathname);u&&(a.pathname=`/shuku/${u[1]}/`,n(a.href,`${h} ${R}[href] \\u7684\\u4F5C\\u54C1 ID`))}catch{}return o},parse(t,r){let e={title:"",authors:[],evidence:{},warnings:[]},o=t.querySelector(h);if(!o)return e;e.title=c(o,F)||"";let n=Array.from(o.querySelectorAll(H)).find(s=>/^\u4F5C\u8005\\s*[\uFF1A:]/.test(d(s.textContent)??"")),i=n&&c(n,"em a");i&&(e.authors=[i]),e.description=k(t,O);let a=m(o.querySelector(".wrap-pic > img")?.getAttribute("src"),r.url);a&&/^https?:\\/\\/cdn\\.qimao\\.com\\/bookimg\\/[^?#]*\\/readerCover\\//.test(a)&&(e.cover_url=a);let u=Array.from(o.querySelectorAll(\'.tags-wrap a[href*="/shuku/a-"]\')).map(s=>d(s.textContent)).filter(s=>!!s);return u.length&&(e.tags=[...new Set(u)]),e.serialization_status=Array.from(o.querySelectorAll(".tags-wrap > .qm-tag")).map(s=>g(d(s.textContent))).find(s=>s!==void 0),e.word_count_text=Array.from(o.querySelectorAll(".statistics-wrap > .txt")).map(s=>d(s.textContent)?.replace(/\\s/g,"")).find(s=>s&&/^\\d[\\d,.]*(?:\u4E07|\u4EBF)?\u5B57$/.test(s)),e.last_updated_at=c(o,N),e.latest_chapter=c(o,R),e.evidence.title=`${h} ${F}`,e.evidence.authors=`${h} ${H}\\uFF08\\u4F5C\\u8005\\u6807\\u7B7E\\uFF09 em a`,e.description&&(e.evidence.description=O),e.cover_url&&(e.evidence.cover_url=`${h} .wrap-pic > img[src]\\uFF0C\\u4F5C\\u54C1\\u5C01\\u9762\\u8DEF\\u5F84`),e.tags&&(e.evidence.tags=`${h} .tags-wrap \\u5185\\u4E66\\u5E93\\u5206\\u7C7B\\u94FE\\u63A5`),e.serialization_status&&(e.evidence.serialization_status=`${h} .tags-wrap > .qm-tag`),e.word_count_text&&(e.evidence.word_count_text=`${h} .statistics-wrap > .txt\\uFF08\\u5B57\\u6570\\uFF09`),e.last_updated_at&&(e.evidence.last_updated_at=`${h} ${N}\\uFF08\\u6700\\u65B0\\u7AE0\\u8282\\u65F6\\u95F4\\uFF09`),e.latest_chapter&&(e.evidence.latest_chapter=`${h} ${R}`),e}};var J=\'td.readtd a[href*="m.jjwxc.net/book2/"]\',A="body > div.b.module > h2.big > span.uninterested-author[data-novelid]",x="#info #left",K=\'td.sptd h1[itemprop="name"] [itemprop="articleSection"]\',G=\'td.sptd h2 [itemprop="author"]\',X=\'tr[itemprop~="newestChapter"]\',V=`${X} [itemprop="headline"] a[itemprop="url"]`,Q=`${X} td[title*="\\u7AE0\\u8282\\u9996\\u53D1\\u65F6\\u95F4"]`,Y=\'img.noveldefaultimage[itemprop="image"]\';function j(t){return t&&/^\\d{4}-\\d{2}-\\d{2}(?: \\d{2}:\\d{2}:\\d{2})?$/.test(t)?t:void 0}function fe(t,r){let e=t.querySelector(Y),o=m(e?.getAttribute("src"),r.url),n=m(e?.getAttribute("_src"),r.url);if(!o||!n||o===n)return;let i=new URL(n),a=new URL(o);if(!(!/^i\\d+-static\\.jjwxc\\.net$/.test(i.hostname)||i.pathname!=="/novelimage.php"||i.searchParams.get("novelid")!==r.id||!/^i\\d+-static\\.jjwxc\\.net$/.test(a.hostname))&&(a.pathname==="/authorimagespace.php"||a.pathname.startsWith("/tmp/backend/authorspace/")))return o}function Z(t,r,e,o){let n=[r,...Array.from(e,i=>d(i.textContent))].filter(i=>!!i);n.length&&(t.tags=[...new Set(n)],t.evidence.tags=o)}function me(t,r,e){let o=\'#novelintro[itemprop="description"]\',n=".smallreadbody",i=\'body > meta[itemprop="dateModified"]\';e.title=c(t,K)||"";let a=c(t,G);a&&(e.authors=[a]),e.cover_url=fe(t,r),e.description=k(t,o),e.serialization_status=g(c(t,\'[itemprop="updataStatus"]\')),e.word_count_text=c(t,\'[itemprop="wordCount"]\'),e.latest_chapter=c(t,V);let u=e.latest_chapter&&j(c(t,Q)?.replace(/\\s*\\*\u6700\u65B0\u66F4\u65B0$/,""));e.last_updated_at=u||j(d(t.querySelector(i)?.getAttribute("content"))),Z(e,c(t,\'[itemprop="genre"]\'),t.querySelectorAll(`${n} a[href*="bookbase.php?bq="]`),"\\u4F5C\\u54C1\\u9875 [itemprop=genre] \\u53CA .smallreadbody \\u5185\\u5BB9\\u6807\\u7B7E\\u94FE\\u63A5"),e.evidence.title=K,e.evidence.authors=G,e.cover_url&&(e.evidence.cover_url=`${Y}[src]\\uFF0C\\u6709\\u522B\\u4E8E\\u672C\\u4E66\\u9ED8\\u8BA4\\u5C01\\u9762 _src`),e.description&&(e.evidence.description=o),e.serialization_status&&(e.evidence.serialization_status="\\u4F5C\\u54C1\\u9875 [itemprop=updataStatus]"),e.word_count_text&&(e.evidence.word_count_text="\\u4F5C\\u54C1\\u9875 [itemprop=wordCount]"),e.latest_chapter&&(e.evidence.latest_chapter=V),e.last_updated_at&&(e.evidence.last_updated_at=u?`${Q} \\u7684\\u53EF\\u89C1\\u66F4\\u65B0\\u65F6\\u95F4`:`${i}[content]\\uFF08\\u4F5C\\u54C1\\u66F4\\u65B0\\u65F6\\u95F4\\uFF09`)}function he(t,r,e){let o=`${x} .authorname-content > a[href^="/wapauthor/"]`,n="li#novelintro",i=`${n} #novelintro_whole`,a=Array.from(t.querySelectorAll(`${x} > li`)),u=f=>a.map(S=>d(S.textContent)).find(S=>S?.startsWith(`${f}\\uFF1A`))?.slice(f.length+1).trim();e.title=d(r.getAttribute("data-novelname"))||"";let s=c(t,o),p=s||d(r.getAttribute("data-authorname"));if(p&&(e.authors=[p]),e.description=k(t,i),e.description)e.evidence.description=i;else if(!t.querySelector(i)){let f=t.querySelector(n)?.childNodes,S=Array.from(f??[],b=>b.nodeType===3?b.textContent?.replace(/\\s+/g," "):b.nodeName==="BR"?`\n`:"").join("");e.description=d(S.replace(/^\\s*\u7B80\u4ECB\\s*[\uFF1A:]\\s*/,"").replace(/ *\\n */g,`\n`)),e.description&&(e.evidence.description=`${n} \\u7684\\u76F4\\u63A5\\u6587\\u672C\\u4E0E br`)}let w=u("\\u72B6\\u6001");e.serialization_status=g(w),e.word_count_text=w?.split("/").map(f=>f.trim()).find(f=>/^\\d+\u5B57$/.test(f));let q=t.querySelector(\'meta[name="description"]\')?.getAttribute("content");e.last_updated_at=j(q?.match(/\\|\u6700\u65B0\u66F4\u65B0\\s*[\uFF1A:]\\s*([^|]+)\\|/)?.[1].trim()),Z(e,u("\\u7C7B\\u578B"),t.querySelectorAll(`${x} > li a[href^="/assort/"]`),"\\u79FB\\u52A8\\u4F5C\\u54C1\\u9875\\u7C7B\\u578B\\u53CA\\u5185\\u5BB9\\u6807\\u7B7E\\u94FE\\u63A5"),e.evidence.title=`${A}[data-novelname]`,e.evidence.authors=s?o:`${A}[data-authorname]`,e.serialization_status&&(e.evidence.serialization_status=`${x} \\u72B6\\u6001`),e.word_count_text&&(e.evidence.word_count_text=`${x} \\u72B6\\u6001\\u4E2D\\u7684\\u5B57\\u6570`),e.last_updated_at&&(e.evidence.last_updated_at=\'meta[name="description"] \\u7684\\u6700\\u65B0\\u66F4\\u65B0\\uFF08\\u4F5C\\u54C1\\u66F4\\u65B0\\u65F6\\u95F4\\uFF09\')}var ee={provider:"jjwxc",name:"\\u664B\\u6C5F\\u6587\\u5B66\\u57CE",recoveryHint:"\\u8BF7\\u6B63\\u5E38\\u6253\\u5F00\\u684C\\u9762\\u6216\\u79FB\\u52A8\\u4F5C\\u54C1\\u9875\\uFF0C\\u4F7F\\u7528\\u6D4F\\u89C8\\u5668\\u91C7\\u96C6\\u4E66\\u7B7E\\uFF0C\\u6216\\u9009\\u62E9\\u53E6\\u5B58\\u7684 HTML \\u6587\\u4EF6\\u3002",browserCapture:!0,matchUrl(t){let r;if(t.hostname==="www.jjwxc.net"&&t.pathname==="/onebook.php"&&!t.searchParams.has("chapterid")){let e=t.searchParams.getAll("novelid");e.length===1&&/^\\d+$/.test(e[0])&&(r=e[0])}return t.hostname==="m.jjwxc.net"&&(r=/^\\/book2\\/(\\d+)\\/?$/.exec(t.pathname)?.[1]),r?{provider:"jjwxc",id:r,url:`https://www.jjwxc.net/onebook.php?novelid=${r}`}:void 0},identities(t,r,e){let{identities:o,addUrl:n}=y(t,r,e);n(t.querySelector(J)?.getAttribute("href"),`${J}[href]`);let i=t.querySelector(A)?.getAttribute("data-novelid");return i&&/^\\d+$/.test(i)&&o.push({book:{...r,id:i},evidence:`${A}[data-novelid]`}),o},parse(t,r){let e={title:"",authors:[],evidence:{},warnings:[]},o=t.querySelector(A);return o?he(t,o,e):me(t,r,e),e}};var E=[I,z,W,ee];function $(t){let r=E.find(e=>e.provider===t);if(!r)throw new Error(`\\u4E0D\\u652F\\u6301\\u7684\\u4F5C\\u54C1\\u6765\\u6E90\\uFF1A${t}`);return r}function _(t){let r;try{r=new URL(t.trim())}catch{throw new Error("\\u8BF7\\u8F93\\u5165\\u5B8C\\u6574\\u7684\\u4F5C\\u54C1\\u8BE6\\u60C5\\u9875\\u94FE\\u63A5\\u3002")}if(!["https:","http:"].includes(r.protocol)||r.username||r.password||r.port)throw new Error("\\u4F5C\\u54C1\\u94FE\\u63A5\\u5FC5\\u987B\\u662F\\u666E\\u901A\\u7684 HTTP \\u6216 HTTPS \\u5B98\\u7F51\\u94FE\\u63A5\\u3002");for(let e of E){let o=e.matchUrl(r);if(o)return o}throw new Error(`\\u4EC5\\u652F\\u6301${E.map(e=>e.name).join("\\u3001")}\\u4F5C\\u54C1\\u8BE6\\u60C5\\u9875\\uFF1B\\u8BF7\\u52FF\\u4F7F\\u7528\\u7AE0\\u8282\\u6216\\u641C\\u7D22\\u9875\\u94FE\\u63A5\\u3002`)}function U(t,r,e){let o=$(r.provider),n=M(o.identities(t,r,_),r),i=o.parse(t,r,_),a={...i,...r,fetched_at:new Date().toISOString(),acquisition:e,evidence:{identity:n,...i.evidence}};if(!a.title||a.authors.length===0)throw new Error("\\u672A\\u8BC6\\u522B\\u5230\\u53EF\\u9760\\u7684\\u4E66\\u540D\\u548C\\u4F5C\\u8005\\u3002\\u9875\\u9762\\u53EF\\u80FD\\u662F\\u9A8C\\u8BC1\\u9875\\u3001\\u767B\\u5F55\\u9875\\u6216\\u7ED3\\u6784\\u5DF2\\u53D8\\u5316\\uFF1B\\u8BF7\\u5728\\u6D4F\\u89C8\\u5668\\u786E\\u8BA4\\u4F5C\\u54C1\\u8BE6\\u60C5\\u9875\\uFF0C\\u6216\\u4F7F\\u7528\\u624B\\u52A8\\u5EFA\\u6863\\u3002");return a.cover_url||a.warnings.push("\\u672A\\u63D0\\u53D6\\u5230\\u53EF\\u7528\\u5C01\\u9762\\u5730\\u5740\\uFF0C\\u53EF\\u7A0D\\u540E\\u624B\\u52A8\\u8865\\u5145\\u3002"),a.description||a.warnings.push("\\u672A\\u63D0\\u53D6\\u5230\\u4F5C\\u54C1\\u7B80\\u4ECB\\uFF0C\\u53EF\\u7A0D\\u540E\\u624B\\u52A8\\u8865\\u5145\\u3002"),!a.first_published_year&&!a.first_published_at&&a.warnings.push("\\u672A\\u83B7\\u5F97\\u660E\\u786E\\u7684\\u9996\\u53D1\\u65E5\\u671F\\uFF0C\\u9996\\u53D1\\u5E74\\u4EFD\\u7559\\u7A7A\\uFF1B\\u4E0D\\u4F1A\\u7528\\u6700\\u8FD1\\u66F4\\u65B0\\u65F6\\u95F4\\u63A8\\u65AD\\u5E74\\u4EFD\\u3002"),a}function te(t){return JSON.stringify({format:"webnovel-import-capture",version:1,metadata:t})}function B(t,r){let e;try{e=new URL(r)}catch{return!1}if(e.protocol!=="https:"||e.username||e.password||e.port)return!1;switch(t){case"qidian":return e.hostname==="www.qidian.com"&&e.pathname.startsWith("/so/");case"fanqie":return e.hostname==="fanqienovel.com"&&(e.pathname.startsWith("/search/")||e.pathname==="/");case"qimao":return e.hostname==="www.qimao.com"&&/^\\/search\\/index\\/?$/.test(e.pathname);case"jjwxc":return["my.jjwxc.net","www.jjwxc.net"].includes(e.hostname)&&e.pathname==="/search.php"}}var D=t=>`${t.provider}:${t.id}`;var re=Symbol.for("webnovel-import.search-result-handler");function oe(t,r){try{let e=_(new URL(r,location.href).href);if(e.provider===t)return e.url}catch{}}function ne(t,r){if(B(t,location.href)){if(t==="jjwxc"){let e=document.querySelector("form#formleft"),o=e?.querySelector(\'input#autoComplete[name="kw"]\');e&&o&&(e.target="_self",o.value||(o.value=r))}if(!Reflect.get(window,re)){if(Reflect.set(window,re,!0),t==="fanqie"){let e=window.open.bind(window);window.open=(o,n,i)=>{let a=o&&navigator.userActivation?.isActive&&B(t,location.href)?oe(t,o):void 0;return a?(location.assign(a),null):e(o,n,i)}}window.addEventListener("click",e=>{if(!e.isTrusted||e.button!==0||!B(t,location.href))return;let o=e.target instanceof Element?e.target.closest("a[href]"):null;if(!o)return;let n=oe(t,o.href);n&&(e.preventDefault(),e.stopImmediatePropagation(),location.assign(n))},{capture:!0})}}}function ie(t){try{let r=_(location.href);if(D(r)!==D(_(t)))throw new Error("\\u4F5C\\u54C1\\u9875\\u5DF2\\u5207\\u6362\\uFF0C\\u8BF7\\u91CD\\u65B0\\u9009\\u4E2D\\u4F5C\\u54C1\\u3002");return{metadata:U(document,r,"browser")}}catch(r){return{error:r instanceof Error?r.message:"\\u4F5C\\u54C1\\u8D44\\u6599\\u6682\\u65F6\\u65E0\\u6CD5\\u8BFB\\u53D6\\u3002"}}}async function ge(t){try{let r=_(location.href);if(!$(r.provider).browserCapture)throw new Error("\\u6B64\\u5E73\\u53F0\\u53EF\\u4ECE Obsidian \\u7684\\u94FE\\u63A5\\u6216 HTML \\u5165\\u53E3\\u5BFC\\u5165\\u3002");let o=U(document,r,"browser"),n=te(o);try{await navigator.clipboard.writeText(n)}catch{if(window.prompt("\\u6D4F\\u89C8\\u5668\\u672A\\u5141\\u8BB8\\u76F4\\u63A5\\u590D\\u5236\\u3002\\u8BF7\\u590D\\u5236\\u4E0B\\u65B9\\u5B8C\\u6574\\u8D44\\u6599\\uFF0C\\u518D\\u6309\\u786E\\u5B9A\\u8FD4\\u56DE Obsidian\\uFF1B\\u53D6\\u6D88\\u5219\\u505C\\u6B62\\u3002",n)===null)return}let i=new URLSearchParams({vault:t,clipboard:"1",provider:r.provider,id:r.id,capturedAt:o.fetched_at}).toString().replace(/\\+/g,"%20");location.assign(`obsidian://webnovel-import?${i}`)}catch(r){window.alert(`\\u7F51\\u6587\\u8D44\\u6599\\u5C1A\\u672A\\u91C7\\u96C6\\uFF1A${r instanceof Error?r.message:String(r)}`)}}return pe(we);})();\n';
+  return '"use strict";var WebnovelBrowser=(()=>{var C=Object.defineProperty;var de=Object.getOwnPropertyDescriptor;var ue=Object.getOwnPropertyNames;var pe=Object.prototype.hasOwnProperty;var le=(t,r)=>{for(var e in r)C(t,e,{get:r[e],enumerable:!0})},fe=(t,r,e,o)=>{if(r&&typeof r=="object"||typeof r=="function")for(let n of ue(r))!pe.call(t,n)&&n!==e&&C(t,n,{get:()=>r[n],enumerable:!(o=de(r,n))||o.enumerable});return t};var me=t=>fe(C({},"__esModule",{value:!0}),t);var be={};le(be,{capture:()=>_e,prepareSearchPage:()=>se,readSearchWork:()=>ce});var s=t=>t?.replace(/\\u00a0/g," ").replace(/[\\t ]+/g," ").trim()||void 0;function c(t,r){return s(t.querySelector(r)?.textContent)}function g(t,r){let e=t.querySelector(r);if(!e)return;let o=e.cloneNode(!0);return o.querySelectorAll("br").forEach(n=>n.replaceWith(`\n`)),o.querySelectorAll("script, style").forEach(n=>n.remove()),s(o.textContent?.replace(/\\r\\n?/g,`\n`).replace(/[\\t ]*\\n[\\t ]*/g,`\n`))}function p(t,r){return s(t.querySelector(`meta[property="${r}"], meta[name="${r}"]`)?.getAttribute("content"))}function w(t,r){if(t?.trim())try{let e=new URL(t.trim(),r);return["http:","https:"].includes(e.protocol)&&!e.username&&!e.password?e.href:void 0}catch{return}}function m(t){if(!t)return;let r=t.split(/[\\s/\uFF0F|\uFF5C]+/);if(r.some(e=>/^(?:\u5DF2(?:\u7ECF)?)?(?:\u5B8C\u7ED3|\u5B8C\u672C|\u5B8C\u6210)$/.test(e)))return"completed";if(r.some(e=>/^(?:\u5DF2)?(?:\u6682\u505C(?:\u66F4\u65B0)?|\u505C\u66F4|\u65AD\u66F4)\u4E2D?$/.test(e)))return"paused";if(r.some(e=>/^(?:\u6B63\u5728)?\u8FDE\u8F7D\u4E2D?$/.test(e)))return"ongoing"}function b(t,r,e){let o=[],n=new URL(r.url);n.search="",n.pathname=n.pathname.replace(/\\/\\d+(\\/?)$/,"/_$1");let i=(a,u)=>{if(a?.trim())try{o.push({book:e(new URL(a,n).href),evidence:u})}catch{}};i(t.querySelector(\'link[rel="canonical"]\')?.getAttribute("href"),\'link[rel="canonical"]\');for(let a of["og:url","og:novel:book_url","og:novel:read_url"])i(p(t,a),`meta ${a}`);return{identities:o,addUrl:i}}function I(t,r){if(!t.length)throw new Error("\\u672A\\u8BC6\\u522B\\u5230\\u53EF\\u6838\\u5BF9\\u7684\\u4F5C\\u54C1\\u6807\\u8BC6\\uFF0C\\u4E0D\\u80FD\\u5C06\\u9875\\u9762\\u8D44\\u6599\\u7ED1\\u5B9A\\u5230\\u8F93\\u5165\\u94FE\\u63A5\\uFF1B\\u8BF7\\u63D0\\u4F9B\\u5B8C\\u6574\\u4F5C\\u54C1\\u8BE6\\u60C5\\u9875\\u6216\\u4F7F\\u7528\\u624B\\u52A8\\u5EFA\\u6863\\u3002");for(let{book:e}of t)if(e.provider!==r.provider||e.id!==r.id)throw new Error("\\u9875\\u9762\\u6807\\u8BC6\\u4E0E\\u8F93\\u5165\\u7684\\u4F5C\\u54C1\\u94FE\\u63A5\\u4E0D\\u4E00\\u81F4\\uFF0C\\u8BF7\\u6838\\u5BF9\\u94FE\\u63A5\\u548C HTML \\u6587\\u4EF6\\u3002");return t.map(e=>e.evidence).join("\\uFF1B")}function M(t,r){let e=w(t,r.url);return e&&/^\\/qdbimg\\/\\d+\\/(\\d+)\\/[^/]+$/.exec(new URL(e).pathname)?.[1]===r.id?e:void 0}var z={provider:"qidian",name:"\\u8D77\\u70B9\\u4E2D\\u6587\\u7F51",recoveryHint:"\\u8BF7\\u6B63\\u5E38\\u6253\\u5F00\\u4F5C\\u54C1\\u9875\\uFF0C\\u4F7F\\u7528\\u8BBE\\u7F6E\\u4E2D\\u7684\\u6D4F\\u89C8\\u5668\\u91C7\\u96C6\\u4E66\\u7B7E\\uFF0C\\u6216\\u9009\\u62E9\\u53E6\\u5B58\\u7684 HTML \\u6587\\u4EF6\\u3002",browserCapture:!0,matchUrl(t){let e=(t.hostname==="book.qidian.com"?/^\\/info\\/(\\d+)\\/?$/:["www.qidian.com","m.qidian.com"].includes(t.hostname)?/^\\/book\\/(\\d+)\\/?$/:void 0)?.exec(t.pathname)?.[1];return e?{provider:"qidian",id:e,url:`https://www.qidian.com/book/${e}/`}:void 0},identities(t,r,e){let{identities:o}=b(t,r,e),n=t.querySelector("#book-detail #bookImg")?.getAttribute("data-bid");return n&&/^\\d+$/.test(n)&&o.push({book:{...r,id:n},evidence:"#book-detail #bookImg[data-bid]"}),o},parse(t,r){let e={title:"",authors:[],evidence:{},warnings:[]},o=t.querySelector("#book-detail .book-info-top"),n=o?c(o,"#bookName"):void 0,i=o?s(c(o,".book-meta .author")?.replace(/^\u4F5C\u8005\\s*[\uFF1A:]\\s*/,"")):void 0;e.title=n||p(t,"og:novel:book_name")||"";let a=i||p(t,"og:novel:author");a&&(e.authors=[a]);let u=g(t,"#book-intro-detail");e.description=u||p(t,"og:novel:description")||p(t,"og:description");let d=t.querySelector("#book-detail #bookImg"),_=d?.getAttribute("data-bid")===r.id?M(d.querySelector("img")?.getAttribute("src"),r):void 0;e.cover_url=_||M(p(t,"og:image"),r);let k=o?Array.from(o.querySelectorAll(".book-attribute a")).map(h=>s(h.textContent)).filter(h=>!!h):[],R=p(t,"og:novel:category");k.length?e.tags=[...new Set(k)]:R&&(e.tags=[R]);let l=o?Array.from(o.querySelectorAll(".book-attribute span")).map(h=>m(s(h.textContent))).find(h=>h!==void 0):void 0;e.serialization_status=l||m(p(t,"og:novel:status"));let y=(o?Array.from(o.querySelectorAll(".count cite")).find(h=>s(h.textContent)==="\\u5B57"):void 0)?.previousElementSibling,L=y?.tagName.toLowerCase()==="em"&&s(y.textContent)?`${s(y.textContent)}\\u5B57`:void 0;e.word_count_text=L||p(t,"og:novel:word_count");let T=o?s(c(o,".book-meta .update-time")?.replace(/^\u66F4\u65B0\u65F6\u95F4\\s*[\uFF1A:]\\s*/,"")):void 0,P=o?s(c(o,".book-latest-chapter")?.replace(/^\u6700\u65B0\u7AE0\u8282\\s*[\uFF1A:]\\s*/,"")):void 0;return e.last_updated_at=T||p(t,"og:novel:update_time"),e.latest_chapter=P||p(t,"og:novel:latest_chapter_name"),e.evidence.title=n?"#book-detail .book-info-top #bookName":"meta og:novel:book_name",e.evidence.authors=i?"#book-detail .book-info-top .book-meta .author":"meta og:novel:author",e.description&&(e.evidence.description=u?"#book-intro-detail\\uFF1B\\u4FDD\\u7559br\\u6362\\u884C":"meta og:novel:description / og:description"),e.cover_url&&(e.evidence.cover_url=_?"#book-detail #bookImg[data-bid\\u4E0E\\u4F5C\\u54C1ID\\u4E00\\u81F4] img[src]":"meta og:image"),e.tags&&(e.evidence.tags=k.length?"#book-detail .book-info-top .book-attribute a":"meta og:novel:category"),e.serialization_status&&(e.evidence.serialization_status=l?"#book-detail .book-info-top .book-attribute span":"meta og:novel:status"),e.word_count_text&&(e.evidence.word_count_text=L?"#book-detail .book-info-top .count\\uFF1B\\u4EC5\\u53D6\\u5B57\\u6570\\uFF0C\\u4FDD\\u7559\\u663E\\u793A\\u7CBE\\u5EA6":"meta og:novel:word_count"),e.last_updated_at&&(e.evidence.last_updated_at=T?"#book-detail .book-info-top .update-time\\uFF1B\\u975E\\u9996\\u53D1\\u65E5\\u671F":"meta og:novel:update_time\\uFF1B\\u975E\\u9996\\u53D1\\u65E5\\u671F"),e.latest_chapter&&(e.evidence.latest_chapter=P?"#book-detail .book-info-top .book-latest-chapter":"meta og:novel:latest_chapter_name"),e}};function H(t){let r=[];for(let e of Array.from(t.querySelectorAll(\'script[type="application/ld+json"]\')))try{let o=JSON.parse(e.textContent||"");for(let n of Array.isArray(o)?o:[o])n&&typeof n=="object"&&typeof n["@id"]=="string"&&r.push(n)}catch{continue}return r}function F(t,r){if(!t?.trim()||/^\\d+$|^[?#]/.test(t.trim()))return;let e=w(t,r);if(e&&!new URL(e).pathname.includes("/novel-static/5cb03bd354145bc7815a5e09d4b15cfc"))return e}function he(t,r,e){for(let n of H(t)){let i;try{i=e(n["@id"])}catch{continue}if(i.provider!==r.provider||i.id!==r.id)continue;let a=n.images??n.image,u=Array.isArray(a)?a:[a];for(let d of u){if(typeof d!="string")continue;let _=F(d,r.url);if(_)return{url:_,evidence:"\\u4F5C\\u54C1\\u9875 JSON-LD images/image\\uFF0C@id \\u4E0E\\u4F5C\\u54C1\\u94FE\\u63A5\\u4E00\\u81F4"}}}let o=F(t.querySelector(".page-header-info .book-cover-img")?.getAttribute("src"),r.url);if(o)return{url:o,evidence:"\\u4F5C\\u54C1\\u9875 .page-header-info .book-cover-img[src]\\uFF0C\\u5DF2\\u6392\\u9664\\u5DF2\\u77E5\\u52A0\\u8F7D\\u5360\\u4F4D\\u56FE"}}var N={provider:"fanqie",name:"\\u756A\\u8304\\u5C0F\\u8BF4",recoveryHint:"\\u53EF\\u5728\\u6D4F\\u89C8\\u5668\\u6B63\\u5E38\\u6253\\u5F00\\u540E\\u9009\\u62E9\\u53E6\\u5B58\\u7684 HTML \\u6587\\u4EF6\\uFF0C\\u6216\\u624B\\u52A8\\u8865\\u586B\\u3002",matchUrl(t){let r=t.hostname==="fanqienovel.com"?/^\\/page\\/(\\d+)\\/?$/.exec(t.pathname)?.[1]:void 0;return r?{provider:"fanqie",id:r,url:`https://fanqienovel.com/page/${r}`}:void 0},identities(t,r,e){let{identities:o,addUrl:n}=b(t,r,e);for(let i of H(t))n(i["@id"],"\\u4F5C\\u54C1\\u9875 JSON-LD \\u9876\\u5C42 @id");return o},parse(t,r,e){let o={title:"",authors:[],evidence:{},warnings:[]},n=t.querySelector(".page-header-info");o.title=n&&c(n,".info-name h1")||"";let i=n&&c(n,".author-name-text");i&&(o.authors=[i]);let a=he(t,r,e);return a&&(o.cover_url=a.url,o.evidence.cover_url=a.evidence),n&&(o.tags=Array.from(n.querySelectorAll(".info-label-grey")).map(u=>s(u.textContent)).filter(u=>!!u),o.serialization_status=m(c(n,".info-label-yellow")),o.word_count_text=c(n,".info-count-word")?.replace(/\\s/g,""),o.last_updated_at=c(n,".info-last-time"),o.latest_chapter=c(n,".info-last-title")?.replace(/^\u6700\u8FD1\u66F4\u65B0\\s*[\uFF1A:]\\s*/,"")),o.description=g(t,".page-body .page-abstract-content"),o.evidence.title="\\u4F5C\\u54C1\\u9875 .page-header-info .info-name h1",o.evidence.authors="\\u4F5C\\u54C1\\u9875 .page-header-info .author-name-text",o.description&&(o.evidence.description="\\u4F5C\\u54C1\\u9875 .page-body .page-abstract-content"),o.tags?.length&&(o.evidence.tags="\\u4F5C\\u54C1\\u9875 .page-header-info .info-label-grey"),o.serialization_status&&(o.evidence.serialization_status="\\u4F5C\\u54C1\\u9875 .info-label-yellow"),o.word_count_text&&(o.evidence.word_count_text="\\u4F5C\\u54C1\\u9875 .info-count-word\\uFF1B\\u4FDD\\u7559\\u7F51\\u7AD9\\u663E\\u793A\\u7CBE\\u5EA6"),o.last_updated_at&&(o.evidence.last_updated_at="\\u4F5C\\u54C1\\u9875 .info-last-time\\uFF1B\\u5E73\\u53F0\\u539F\\u59CB\\u663E\\u793A\\u65F6\\u95F4\\uFF0C\\u975E\\u9996\\u53D1\\u65E5\\u671F"),o.latest_chapter&&(o.evidence.latest_chapter="\\u4F5C\\u54C1\\u9875 .info-last-title"),o}};var f=".book-information",O=".wrap-txt > .title > .txt",W=".sub-title .txt",q=".update-info .update-chapter-title a",J=".update-info .update-time",K=".book-introduction .intro",G={provider:"qimao",name:"\\u4E03\\u732B\\u4E2D\\u6587\\u7F51",recoveryHint:"\\u8BF7\\u6B63\\u5E38\\u6253\\u5F00\\u4F5C\\u54C1\\u9875\\uFF0C\\u4F7F\\u7528\\u6D4F\\u89C8\\u5668\\u91C7\\u96C6\\u4E66\\u7B7E\\uFF0C\\u6216\\u9009\\u62E9\\u53E6\\u5B58\\u7684 HTML \\u6587\\u4EF6\\u3002",browserCapture:!0,matchUrl(t){let r=t.hostname==="www.qimao.com"?/^\\/shuku\\/(\\d+)\\/?$/.exec(t.pathname)?.[1]:void 0;return r?{provider:"qimao",id:r,url:`https://www.qimao.com/shuku/${r}/`}:void 0},identities(t,r,e){let{identities:o,addUrl:n}=b(t,r,e),i=t.querySelector(`${f} ${q}`)?.getAttribute("href");if(i)try{let a=new URL(i,r.url),u=/^\\/shuku\\/(\\d+)-\\d+\\/?$/.exec(a.pathname);u&&(a.pathname=`/shuku/${u[1]}/`,n(a.href,`${f} ${q}[href] \\u7684\\u4F5C\\u54C1 ID`))}catch{}return o},parse(t,r){let e={title:"",authors:[],evidence:{},warnings:[]},o=t.querySelector(f);if(!o)return e;e.title=c(o,O)||"";let n=Array.from(o.querySelectorAll(W)).find(d=>/^\u4F5C\u8005\\s*[\uFF1A:]/.test(s(d.textContent)??"")),i=n&&c(n,"em a");i&&(e.authors=[i]),e.description=g(t,K);let a=w(o.querySelector(".wrap-pic > img")?.getAttribute("src"),r.url);a&&/^https?:\\/\\/cdn\\.qimao\\.com\\/bookimg\\/[^?#]*\\/readerCover\\//.test(a)&&(e.cover_url=a);let u=Array.from(o.querySelectorAll(\'.tags-wrap a[href*="/shuku/a-"]\')).map(d=>s(d.textContent)).filter(d=>!!d);return u.length&&(e.tags=[...new Set(u)]),e.serialization_status=Array.from(o.querySelectorAll(".tags-wrap > .qm-tag")).map(d=>m(s(d.textContent))).find(d=>d!==void 0),e.word_count_text=Array.from(o.querySelectorAll(".statistics-wrap > .txt")).map(d=>s(d.textContent)?.replace(/\\s/g,"")).find(d=>d&&/^\\d[\\d,.]*(?:\u4E07|\u4EBF)?\u5B57$/.test(d)),e.last_updated_at=c(o,J),e.latest_chapter=c(o,q),e.evidence.title=`${f} ${O}`,e.evidence.authors=`${f} ${W}\\uFF08\\u4F5C\\u8005\\u6807\\u7B7E\\uFF09 em a`,e.description&&(e.evidence.description=K),e.cover_url&&(e.evidence.cover_url=`${f} .wrap-pic > img[src]\\uFF0C\\u4F5C\\u54C1\\u5C01\\u9762\\u8DEF\\u5F84`),e.tags&&(e.evidence.tags=`${f} .tags-wrap \\u5185\\u4E66\\u5E93\\u5206\\u7C7B\\u94FE\\u63A5`),e.serialization_status&&(e.evidence.serialization_status=`${f} .tags-wrap > .qm-tag`),e.word_count_text&&(e.evidence.word_count_text=`${f} .statistics-wrap > .txt\\uFF08\\u5B57\\u6570\\uFF09`),e.last_updated_at&&(e.evidence.last_updated_at=`${f} ${J}\\uFF08\\u6700\\u65B0\\u7AE0\\u8282\\u65F6\\u95F4\\uFF09`),e.latest_chapter&&(e.evidence.latest_chapter=`${f} ${q}`),e}};var V=\'td.readtd a[href*="m.jjwxc.net/book2/"]\',A="body > div.b.module > h2.big > span.uninterested-author[data-novelid]",x="#info #left",Q=\'td.sptd h1[itemprop="name"] [itemprop="articleSection"]\',X=\'td.sptd h2 [itemprop="author"]\',ee=\'tr[itemprop~="newestChapter"]\',Y=`${ee} [itemprop="headline"] a[itemprop="url"]`,Z=`${ee} td[title*="\\u7AE0\\u8282\\u9996\\u53D1\\u65F6\\u95F4"]`,te=\'img.noveldefaultimage[itemprop="image"]\';function j(t){return t&&/^\\d{4}-\\d{2}-\\d{2}(?: \\d{2}:\\d{2}:\\d{2})?$/.test(t)?t:void 0}function ge(t,r){let e=t.querySelector(te),o=w(e?.getAttribute("src"),r.url),n=w(e?.getAttribute("_src"),r.url);if(!o||!n||o===n)return;let i=new URL(n),a=new URL(o);if(!(!/^i\\d+-static\\.jjwxc\\.net$/.test(i.hostname)||i.pathname!=="/novelimage.php"||i.searchParams.get("novelid")!==r.id||!/^i\\d+-static\\.jjwxc\\.net$/.test(a.hostname))&&(a.pathname==="/authorimagespace.php"||a.pathname.startsWith("/tmp/backend/authorspace/")))return o}function re(t,r,e,o){let n=[r,...Array.from(e,i=>s(i.textContent))].filter(i=>!!i);n.length&&(t.tags=[...new Set(n)],t.evidence.tags=o)}function we(t,r,e){let o=\'#novelintro[itemprop="description"]\',n=".smallreadbody",i=\'body > meta[itemprop="dateModified"]\';e.title=c(t,Q)||"";let a=c(t,X);a&&(e.authors=[a]),e.cover_url=ge(t,r),e.description=g(t,o),e.serialization_status=m(c(t,\'[itemprop="updataStatus"]\')),e.word_count_text=c(t,\'[itemprop="wordCount"]\'),e.latest_chapter=c(t,Y);let u=e.latest_chapter&&j(c(t,Z)?.replace(/\\s*\\*\u6700\u65B0\u66F4\u65B0$/,""));e.last_updated_at=u||j(s(t.querySelector(i)?.getAttribute("content"))),re(e,c(t,\'[itemprop="genre"]\'),t.querySelectorAll(`${n} a[href*="bookbase.php?bq="]`),"\\u4F5C\\u54C1\\u9875 [itemprop=genre] \\u53CA .smallreadbody \\u5185\\u5BB9\\u6807\\u7B7E\\u94FE\\u63A5"),e.evidence.title=Q,e.evidence.authors=X,e.cover_url&&(e.evidence.cover_url=`${te}[src]\\uFF0C\\u6709\\u522B\\u4E8E\\u672C\\u4E66\\u9ED8\\u8BA4\\u5C01\\u9762 _src`),e.description&&(e.evidence.description=o),e.serialization_status&&(e.evidence.serialization_status="\\u4F5C\\u54C1\\u9875 [itemprop=updataStatus]"),e.word_count_text&&(e.evidence.word_count_text="\\u4F5C\\u54C1\\u9875 [itemprop=wordCount]"),e.latest_chapter&&(e.evidence.latest_chapter=Y),e.last_updated_at&&(e.evidence.last_updated_at=u?`${Z} \\u7684\\u53EF\\u89C1\\u66F4\\u65B0\\u65F6\\u95F4`:`${i}[content]\\uFF08\\u4F5C\\u54C1\\u66F4\\u65B0\\u65F6\\u95F4\\uFF09`)}function ve(t,r,e){let o=`${x} .authorname-content > a[href^="/wapauthor/"]`,n="li#novelintro",i=`${n} #novelintro_whole`,a=Array.from(t.querySelectorAll(`${x} > li`)),u=l=>a.map(S=>s(S.textContent)).find(S=>S?.startsWith(`${l}\\uFF1A`))?.slice(l.length+1).trim();e.title=s(r.getAttribute("data-novelname"))||"";let d=c(t,o),_=d||s(r.getAttribute("data-authorname"));if(_&&(e.authors=[_]),e.description=g(t,i),e.description)e.evidence.description=i;else if(!t.querySelector(i)){let l=t.querySelector(n)?.childNodes,S=Array.from(l??[],y=>y.nodeType===3?y.textContent?.replace(/\\s+/g," "):y.nodeName==="BR"?`\n`:"").join("");e.description=s(S.replace(/^\\s*\u7B80\u4ECB\\s*[\uFF1A:]\\s*/,"").replace(/ *\\n */g,`\n`)),e.description&&(e.evidence.description=`${n} \\u7684\\u76F4\\u63A5\\u6587\\u672C\\u4E0E br`)}let k=u("\\u72B6\\u6001");e.serialization_status=m(k),e.word_count_text=k?.split("/").map(l=>l.trim()).find(l=>/^\\d+\u5B57$/.test(l));let R=t.querySelector(\'meta[name="description"]\')?.getAttribute("content");e.last_updated_at=j(R?.match(/\\|\u6700\u65B0\u66F4\u65B0\\s*[\uFF1A:]\\s*([^|]+)\\|/)?.[1].trim()),re(e,u("\\u7C7B\\u578B"),t.querySelectorAll(`${x} > li a[href^="/assort/"]`),"\\u79FB\\u52A8\\u4F5C\\u54C1\\u9875\\u7C7B\\u578B\\u53CA\\u5185\\u5BB9\\u6807\\u7B7E\\u94FE\\u63A5"),e.evidence.title=`${A}[data-novelname]`,e.evidence.authors=d?o:`${A}[data-authorname]`,e.serialization_status&&(e.evidence.serialization_status=`${x} \\u72B6\\u6001`),e.word_count_text&&(e.evidence.word_count_text=`${x} \\u72B6\\u6001\\u4E2D\\u7684\\u5B57\\u6570`),e.last_updated_at&&(e.evidence.last_updated_at=\'meta[name="description"] \\u7684\\u6700\\u65B0\\u66F4\\u65B0\\uFF08\\u4F5C\\u54C1\\u66F4\\u65B0\\u65F6\\u95F4\\uFF09\')}var oe={provider:"jjwxc",name:"\\u664B\\u6C5F\\u6587\\u5B66\\u57CE",recoveryHint:"\\u8BF7\\u6B63\\u5E38\\u6253\\u5F00\\u684C\\u9762\\u6216\\u79FB\\u52A8\\u4F5C\\u54C1\\u9875\\uFF0C\\u4F7F\\u7528\\u6D4F\\u89C8\\u5668\\u91C7\\u96C6\\u4E66\\u7B7E\\uFF0C\\u6216\\u9009\\u62E9\\u53E6\\u5B58\\u7684 HTML \\u6587\\u4EF6\\u3002",browserCapture:!0,matchUrl(t){let r;if(t.hostname==="www.jjwxc.net"&&t.pathname==="/onebook.php"&&!t.searchParams.has("chapterid")){let e=t.searchParams.getAll("novelid");e.length===1&&/^\\d+$/.test(e[0])&&(r=e[0])}return t.hostname==="m.jjwxc.net"&&(r=/^\\/book2\\/(\\d+)\\/?$/.exec(t.pathname)?.[1]),r?{provider:"jjwxc",id:r,url:`https://www.jjwxc.net/onebook.php?novelid=${r}`}:void 0},identities(t,r,e){let{identities:o,addUrl:n}=b(t,r,e);n(t.querySelector(V)?.getAttribute("href"),`${V}[href]`);let i=t.querySelector(A)?.getAttribute("data-novelid");return i&&/^\\d+$/.test(i)&&o.push({book:{...r,id:i},evidence:`${A}[data-novelid]`}),o},parse(t,r){let e={title:"",authors:[],evidence:{},warnings:[]},o=t.querySelector(A);return o?ve(t,o,e):we(t,r,e),e}};var E=[z,N,G,oe];function $(t){let r=E.find(e=>e.provider===t);if(!r)throw new Error(`\\u4E0D\\u652F\\u6301\\u7684\\u4F5C\\u54C1\\u6765\\u6E90\\uFF1A${t}`);return r}function v(t){let r;try{r=new URL(t.trim())}catch{throw new Error("\\u8BF7\\u8F93\\u5165\\u5B8C\\u6574\\u7684\\u4F5C\\u54C1\\u8BE6\\u60C5\\u9875\\u94FE\\u63A5\\u3002")}if(!["https:","http:"].includes(r.protocol)||r.username||r.password||r.port)throw new Error("\\u4F5C\\u54C1\\u94FE\\u63A5\\u5FC5\\u987B\\u662F\\u666E\\u901A\\u7684 HTTP \\u6216 HTTPS \\u5B98\\u7F51\\u94FE\\u63A5\\u3002");for(let e of E){let o=e.matchUrl(r);if(o)return o}throw new Error(`\\u4EC5\\u652F\\u6301${E.map(e=>e.name).join("\\u3001")}\\u4F5C\\u54C1\\u8BE6\\u60C5\\u9875\\uFF1B\\u8BF7\\u52FF\\u4F7F\\u7528\\u7AE0\\u8282\\u6216\\u641C\\u7D22\\u9875\\u94FE\\u63A5\\u3002`)}function B(t,r,e){let o=$(r.provider),n=I(o.identities(t,r,v),r),i=o.parse(t,r,v),a={...i,...r,fetched_at:new Date().toISOString(),acquisition:e,evidence:{identity:n,...i.evidence}};if(!a.title||a.authors.length===0)throw new Error("\\u672A\\u8BC6\\u522B\\u5230\\u53EF\\u9760\\u7684\\u4E66\\u540D\\u548C\\u4F5C\\u8005\\u3002\\u9875\\u9762\\u53EF\\u80FD\\u662F\\u9A8C\\u8BC1\\u9875\\u3001\\u767B\\u5F55\\u9875\\u6216\\u7ED3\\u6784\\u5DF2\\u53D8\\u5316\\uFF1B\\u8BF7\\u5728\\u6D4F\\u89C8\\u5668\\u786E\\u8BA4\\u4F5C\\u54C1\\u8BE6\\u60C5\\u9875\\uFF0C\\u6216\\u4F7F\\u7528\\u624B\\u52A8\\u5EFA\\u6863\\u3002");return a.cover_url||a.warnings.push("\\u672A\\u63D0\\u53D6\\u5230\\u53EF\\u7528\\u5C01\\u9762\\u5730\\u5740\\uFF0C\\u53EF\\u7A0D\\u540E\\u624B\\u52A8\\u8865\\u5145\\u3002"),a.description||a.warnings.push("\\u672A\\u63D0\\u53D6\\u5230\\u4F5C\\u54C1\\u7B80\\u4ECB\\uFF0C\\u53EF\\u7A0D\\u540E\\u624B\\u52A8\\u8865\\u5145\\u3002"),!a.first_published_year&&!a.first_published_at&&a.warnings.push("\\u672A\\u83B7\\u5F97\\u660E\\u786E\\u7684\\u9996\\u53D1\\u65E5\\u671F\\uFF0C\\u9996\\u53D1\\u5E74\\u4EFD\\u7559\\u7A7A\\uFF1B\\u4E0D\\u4F1A\\u7528\\u6700\\u8FD1\\u66F4\\u65B0\\u65F6\\u95F4\\u63A8\\u65AD\\u5E74\\u4EFD\\u3002"),a}function ne(t){return JSON.stringify({format:"webnovel-import-capture",version:1,metadata:t})}function U(t,r){let e;try{e=new URL(r)}catch{return!1}if(e.protocol!=="https:"||e.username||e.password||e.port)return!1;switch(t){case"qidian":return e.hostname==="www.qidian.com"&&e.pathname.startsWith("/so/");case"fanqie":return e.hostname==="fanqienovel.com"&&(e.pathname.startsWith("/search/")||e.pathname==="/");case"qimao":return e.hostname==="www.qimao.com"&&/^\\/search\\/index\\/?$/.test(e.pathname);case"jjwxc":return["my.jjwxc.net","www.jjwxc.net"].includes(e.hostname)&&e.pathname==="/search.php"}}var D=t=>`${t.provider}:${t.id}`;var ie=Symbol.for("webnovel-import.search-result-handler");function ae(t,r){try{let e=v(new URL(r,location.href).href);if(e.provider===t)return e.url}catch{}}function se(t,r){if(U(t,location.href)){if(t==="jjwxc"){let e=document.querySelector("form#formleft"),o=e?.querySelector(\'input#autoComplete[name="kw"]\');e&&o&&(e.target="_self",o.value||(o.value=r))}if(!Reflect.get(window,ie)){if(Reflect.set(window,ie,!0),t==="fanqie"){let e=window.open.bind(window);window.open=(o,n,i)=>{let a=o&&navigator.userActivation?.isActive&&U(t,location.href)?ae(t,o):void 0;return a?(location.assign(a),null):e(o,n,i)}}window.addEventListener("click",e=>{if(!e.isTrusted||e.button!==0||!U(t,location.href))return;let o=e.target instanceof Element?e.target.closest("a[href]"):null;if(!o)return;let n=ae(t,o.href);n&&(e.preventDefault(),e.stopImmediatePropagation(),location.assign(n))},{capture:!0})}}}function ce(t){try{let r=v(location.href);if(D(r)!==D(v(t)))throw new Error("\\u4F5C\\u54C1\\u9875\\u5DF2\\u5207\\u6362\\uFF0C\\u8BF7\\u91CD\\u65B0\\u9009\\u4E2D\\u4F5C\\u54C1\\u3002");return{metadata:B(document,r,"browser")}}catch(r){return{error:r instanceof Error?r.message:"\\u4F5C\\u54C1\\u8D44\\u6599\\u6682\\u65F6\\u65E0\\u6CD5\\u8BFB\\u53D6\\u3002"}}}async function _e(t){try{let r=v(location.href);if(!$(r.provider).browserCapture)throw new Error("\\u6B64\\u5E73\\u53F0\\u53EF\\u4ECE Obsidian \\u7684\\u94FE\\u63A5\\u6216 HTML \\u5165\\u53E3\\u5BFC\\u5165\\u3002");let o=B(document,r,"browser"),n=ne(o);try{await navigator.clipboard.writeText(n)}catch{if(window.prompt("\\u6D4F\\u89C8\\u5668\\u672A\\u5141\\u8BB8\\u76F4\\u63A5\\u590D\\u5236\\u3002\\u8BF7\\u590D\\u5236\\u4E0B\\u65B9\\u5B8C\\u6574\\u8D44\\u6599\\uFF0C\\u518D\\u6309\\u786E\\u5B9A\\u8FD4\\u56DE Obsidian\\uFF1B\\u53D6\\u6D88\\u5219\\u505C\\u6B62\\u3002",n)===null)return}let i=new URLSearchParams({vault:t,clipboard:"1",provider:r.provider,id:r.id,capturedAt:o.fetched_at}).toString().replace(/\\+/g,"%20");location.assign(`obsidian://webnovel-import?${i}`)}catch(r){window.alert(`\\u7F51\\u6587\\u8D44\\u6599\\u5C1A\\u672A\\u91C7\\u96C6\\uFF1A${r instanceof Error?r.message:String(r)}`)}}return me(be);})();\n';
 }
 function makeBookmarklet(vault) {
   const script = `void(function(){${browserCaptureBundle()};WebnovelBrowser.capture(${JSON.stringify(vault)});})()`;
@@ -3733,16 +3801,20 @@ var WebnovelPlugin = class extends import_obsidian6.Plugin {
     }
     let recoveryUrl;
     for (const source of sources) {
+      let url;
+      let name = source.provider;
       try {
+        url = storedBookRef(source).url;
+        name = providerName(source.provider);
         if (this.importRoute().kind !== "independent") throw new Error("\u5F53\u524D\u6A21\u5F0F\u5DF2\u5207\u6362\uFF0C\u8BF7\u901A\u8FC7\u5355\u6761\u9884\u89C8\u4EA4\u7ED9 Media Core\u3002");
-        const metadata = await this.importer.fetch(source.url);
+        const metadata = await this.importer.fetch(url);
         if (this.importRoute().kind !== "independent") throw new Error("\u5F53\u524D\u6A21\u5F0F\u5DF2\u5207\u6362\uFF0C\u8BF7\u901A\u8FC7\u5355\u6761\u9884\u89C8\u4EA4\u7ED9 Media Core\u3002");
-        const result = await this.importer.import(metadata, file);
-        new import_obsidian6.Notice(`${providerName(source.provider)}\u5DF2\u5237\u65B0\uFF1A\u91C7\u7528 ${result.adopted.length} \u9879\uFF0C\u4FDD\u7559 ${result.preserved.length} \u9879\u4EBA\u5DE5/\u5176\u4ED6\u6765\u6E90\u503C\u3002${result.warnings.length ? `
+        const result = await this.importer.import(metadata, file, { requireExistingSource: true });
+        new import_obsidian6.Notice(`${name}\u5DF2\u5237\u65B0\uFF1A\u91C7\u7528 ${result.adopted.length} \u9879\uFF0C\u4FDD\u7559 ${result.preserved.length} \u9879\u4EBA\u5DE5/\u5176\u4ED6\u6765\u6E90\u503C\u3002${result.warnings.length ? `
 ${result.warnings.join("\n")}` : ""}`, 8e3);
       } catch (error) {
-        recoveryUrl ?? (recoveryUrl = source.url);
-        new import_obsidian6.Notice(`${providerName(source.provider)}\u5237\u65B0\u5931\u8D25\uFF1A${error instanceof Error ? error.message : String(error)}`, 1e4);
+        recoveryUrl ?? (recoveryUrl = url);
+        new import_obsidian6.Notice(`${name}\u5237\u65B0\u5931\u8D25\uFF1A${error instanceof Error ? error.message : String(error)}`, 1e4);
       }
     }
     if (recoveryUrl) new SingleImportModal(this, file, { url: recoveryUrl }).open();

@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { DOMParser as TestDOMParser } from 'linkedom';
-import { decodeHtmlBytes, getSourceAdapter, parseBookUrl, parseSourceHtml } from '../src/sources';
+import { decodeHtmlBytes, getSourceAdapter, parseBookUrl, parseSourceHtml, storedBookRef } from '../src/sources';
 
 Object.defineProperty(globalThis, 'DOMParser', { value: TestDOMParser, configurable: true });
 
@@ -97,10 +97,32 @@ test('uses the book-identified JSON-LD image instead of Fanqie\'s grey loading p
 });
 
 test('does not emit an unknown status when an optional status field is absent or unrecognized', () => {
-  for (const value of ['', '待确认']) {
+  for (const value of ['', '待确认', '尚未完结', '未停更']) {
     const book = parseSourceHtml(fanqieHtml.replace('已完结', value), fanqieRef);
     assert.equal(book.serialization_status, undefined);
     assert.equal(book.evidence.serialization_status, undefined);
+  }
+});
+
+test('page identity must come from the document and agree with each other book identifier', () => {
+  for (const relative of ['#top', '?utm_source=test', './', ' ']) {
+    assert.throws(() => parseSourceHtml(qidianMeta.replace(qidianRef.url, relative), qidianRef), /作品标识/);
+  }
+  assert.equal(parseSourceHtml(qidianMeta.replace(qidianRef.url, '../1010868264/'), qidianRef).id, qidianRef.id);
+  const conflicting = fanqieHtml.replace('<head>', '<head><link rel="canonical" href="https://fanqienovel.com/page/42">');
+  assert.throws(() => parseSourceHtml(conflicting, parseBookUrl('https://fanqienovel.com/page/42')), /不一致/);
+  assert.throws(() => storedBookRef({ ...fanqieRef, url: qidianRef.url }), /不一致/);
+});
+
+test('cover extraction rejects placeholders, bare IDs and images for a different Qidian work', () => {
+  const placeholder = '//p1-tt.byteimg.com/origin/novel-static/5cb03bd354145bc7815a5e09d4b15cfc';
+  const cover = 'https://example.test/current-cover.jpg';
+  const data = { '@id': fanqieRef.url, images: [placeholder, '123456', cover] };
+  const page = fanqieHtml.replace(/(<script[^>]*>).*?(<\/script>)/, `$1${JSON.stringify([data])}$2`);
+  assert.equal(parseSourceHtml(page, fanqieRef).cover_url, cover);
+  for (const src of ['//bookcover.yuewen.com/qdbimg/349573/42/180.webp', '/img/avatar.jpg']) {
+    const wrongImage = qidianVisible.replace(/\/\/bookcover\.yuewen\.com\/qdbimg\/349573\/1010868264\/\d+\.webp/g, src);
+    assert.equal(parseSourceHtml(wrongImage, qidianRef).cover_url, undefined);
   }
 });
 

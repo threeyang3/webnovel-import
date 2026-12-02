@@ -39,6 +39,8 @@ function fixture(frontmatter?: Record<string, unknown>, cached = frontmatter, co
   const target = new MockFile('已有作品.md');
   const files = new Map<string, MockFile | { path: string }>();
   const notes = new Map<MockFile, string>();
+  const cache = new Map<MockFile, Record<string, unknown>>();
+  if (cached) cache.set(target, cached);
   const counters = { downloads: 0, attachments: 0, creates: 0, updates: 0 };
   if (frontmatter) {
     files.set(target.path, target);
@@ -49,7 +51,7 @@ function fixture(frontmatter?: Record<string, unknown>, cached = frontmatter, co
     return { status: coverStatuses.shift() ?? 200, headers: { 'content-type': 'image/png' }, arrayBuffer: new ArrayBuffer(8) };
   };
   const app = {
-    metadataCache: { getFileCache: (file: MockFile) => file === target ? { frontmatter: cached } : null },
+    metadataCache: { getFileCache: (file: MockFile) => ({ frontmatter: cache.get(file) }) },
     vault: {
       getMarkdownFiles: () => [...notes.keys()],
       getAbstractFileByPath: (path: string) => files.get(path),
@@ -73,8 +75,72 @@ function fixture(frontmatter?: Record<string, unknown>, cached = frontmatter, co
       },
     },
   };
-  return { importer: new Importer(app as unknown as App, () => DEFAULT_SETTINGS), target, notes, counters, files };
+  return { importer: new Importer(app as unknown as App, () => DEFAULT_SETTINGS), target, notes, counters, files, cache };
 }
+
+test('queued cross-platform and manual imports see the new work before indexing', async () => {
+  const { importer, counters } = fixture();
+  const first = importer.import(metadata);
+  const second = importer.import({ ...metadata, provider: 'qidian', id: '42', url: 'https://www.qidian.com/book/42/' });
+  await first;
+  await assert.rejects(second, /单独预览/);
+  await assert.rejects(importer.createManual({ title: metadata.title, authors: metadata.authors }), /可能已存在/);
+  await assert.rejects(importer.import(metadata, undefined, { createSeparate: true }), /已关联/);
+  assert.equal(counters.creates, 1);
+});
+
+test('detaching a source prevents stale exact matches from silently attaching it again', async () => {
+  const { importer, notes, counters, cache } = fixture();
+  const { file } = await importer.import(metadata);
+  const key = file as unknown as MockFile;
+  const parts = notes.get(key)!.split('---\n');
+  const indexed = JSON.parse(parts[1]);
+  cache.set(key, indexed);
+  assert.equal(importer.previewMatches(metadata).exact, file);
+  const detached = structuredClone(indexed);
+  detached.webnovel_import.sources = [];
+  parts[1] = JSON.stringify(detached) + '\n';
+  const markdown = parts.join('---\n');
+  notes.set(key, markdown);
+  await assert.rejects(importer.import(metadata), /已移除此来源/);
+  cache.set(key, detached);
+  assert.deepEqual(importer.previewMatches(metadata).candidates, [file]);
+  await assert.rejects(importer.import(metadata, file, { requireExistingSource: true }), /已移除此来源/);
+  assert.equal(notes.get(key), markdown);
+  assert.equal(counters.updates, 0);
+});
+
+test('refresh reuses a downloaded cover and avoids downloads for a manually cleared cover', async () => {
+  const { importer, notes, counters } = fixture();
+  const { file } = await importer.import(metadata);
+  await importer.import(metadata);
+  const key = file as unknown as MockFile;
+  const parts = notes.get(key)!.split('---\n');
+  const fm = JSON.parse(parts[1]);
+  fm.cover = '';
+  parts[1] = JSON.stringify(fm) + '\n';
+  notes.set(key, parts.join('---\n'));
+  const result = await importer.import({ ...metadata, cover_url: 'https://example.test/changed.png' });
+  assert.ok(result.preserved.includes('cover'));
+  const updated = JSON.parse(notes.get(key)!.split('---\n')[1]);
+  assert.equal(updated.cover, '');
+  assert.equal(updated.webnovel_import.sources[0].cover_url, 'https://example.test/changed.png');
+  assert.equal(counters.downloads, 1);
+  assert.equal(counters.attachments, 1);
+});
+
+test('a work associated by another writer during cover download prevents duplicate creation', async () => {
+  const { importer, target, cache, counters } = fixture({ title: '其他作品' });
+  const download = obsidian.requestUrl;
+  obsidian.requestUrl = async () => {
+    cache.set(target, { webnovel_import: { schema_version: 1, sources: [metadata], adopted: {} } });
+    return download();
+  };
+  await assert.rejects(importer.import(metadata), /归属已变化/);
+  assert.equal(counters.attachments, 0);
+  assert.equal(counters.creates, 0);
+  assert.equal(counters.updates, 0);
+});
 
 test('direct association validates live Work state before requesting or writing a cover', async () => {
   const schemas = [
